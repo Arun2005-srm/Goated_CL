@@ -3,7 +3,7 @@ seed: 42
 device: auto            # auto | cuda | cpu
 gpu:                    # DGX A100: every run uses exactly ONE A100 (40 GB budget, see "A100 budget" below)
   id: auto              # auto = least-used GPU (nvidia-smi) | an index, e.g. 2
-  min_free_gb: 36       # auto only: teacher training peaks ~26 GB, distillation ~30 GB (see below)
+  min_free_gb: 16       # auto only: measured peaks ~11 GB teacher / ~12 GB distillation (+20% headroom)
 performance:            # A100 settings
   amp_dtype: bf16       # bf16 autocast: fp32 range, no loss scaling (ViT-safe) | fp16
   tf32: true            # TF32 tensor cores for fp32 matmuls/convs
@@ -32,7 +32,7 @@ data:
 
 # DGX A100: 128 CPU cores / 8 GPUs = 16 per GPU. 12 workers decode 2K JPEG/PNG fast enough for
 # batch 16 at ~2 it/s; enable data.cache for Cityscapes/IDD 2K PNGs.
-loader: {batch_size: 8, num_workers: 12, pin_memory: true, prefetch_factor: 4}
+loader: {batch_size: 16, num_workers: 12, pin_memory: true, prefetch_factor: 4}
 
 transforms:
   train:                 # teacher supervised training
@@ -51,10 +51,14 @@ transforms:
     - {name: normalize}
 
 # ---------------------------------------------------------------------------------------
-# A100 budget (one 40 GB A100; measured activation memory per image, bf16, 384x768):
-#   teacher ViT-B/16 + BN pyramid decoder   ~86 M + ~9 M params, see METHOD.md "A100 sizing"
-#   student DeepLabV3-R50 (OS 8)            ~39.6 M params
-# On 80 GB A100s double teachers.batch_size and loader.batch_size (keep lr: AdamW, poly).
+# A100 budget (one 40 GB A100), measured by scripts/estimate_memory.py (bf16, 384x768):
+#   teacher ViT-B/16 + BN decoder  94.0 M params, 0.59 GiB activations/image
+#       -> batch 16: ~10.8 GiB (13 GiB with 20% headroom); max ~54 on 40 GB
+#   student DeepLabV3-R50 (OS 8)   39.6 M params, 0.60 GiB activations/image
+#       -> distillation batch 16 + frozen teacher/old student + VoG k=3: ~12.4 GiB (~15 GiB); max ~52
+# Batches stay at 16 (standard ViT-seg / DeepLab recipes) rather than filling the GPU; the
+# spare memory leaves room for 512x1024 crops (~1.8x activations) or OS-8 DeepLabV3+.
+# The estimate excludes cuDNN workspace/fragmentation: re-run it on the DGX to confirm.
 eda:
   enabled: true
   max_images: 300        # per split; null = full scan
@@ -81,7 +85,7 @@ teachers:
   shared_domains: []     # CDTDD "internal data": domains every teacher was also trained on
   per_teacher: {}        # name -> {train_on: [domains], checkpoint: path}
   epochs: 60
-  batch_size: 16         # ViT-B/16 at 384x768 crops: ~26 GB peak on a 40 GB A100
+  batch_size: 16         # ViT-B/16 at 384x768 crops: ~11 GiB measured on a 40 GB A100
   optimizer: adamw       # ViT recipe (SETR/Segmenter/UPerNet-ViT): AdamW + layer-wise lr decay
   lr: 0.00006            # backbone base lr
   layer_decay: 0.9       # lr x 0.9^(depth from top) per ViT block

@@ -72,9 +72,9 @@ report lists any raw label value that the map sends to *ignore*, so you can
 check a mapping on the first run.
 
 **Hardware.** The defaults target one A100 of a DGX A100 (ViT-B/16 teacher, batch 16;
-DeepLabV3-R50 student at output stride 8, batch 8; 384×768; bf16; TF32). See *A100 sizing*
-in METHOD.md and `python scripts/estimate_memory.py --config <cfg>`. On 80 GB A100s, double
-`teachers.batch_size` and `loader.batch_size`. For 2K images, set `data.cache.enabled: true`. It
+DeepLabV3-R50 student at output stride 8, batch 16; 384×768; bf16; TF32; ~11-12 GiB per phase). See *A100 sizing*
+in METHOD.md and `python scripts/estimate_memory.py --config <cfg>`. Both phases fit well inside
+40 GB, so 80 GB A100s need no change. For 2K images, set `data.cache.enabled: true`. It
 resizes everything once to `data.cache.size`, which makes loading much faster.
 
 ## Modular components (ablations)
