@@ -3,6 +3,7 @@
     python scripts/run_ablations.py --config configs/driving_dil.yaml                 # everything
     python scripts/run_ablations.py --config configs/driving_dil.yaml --only se2d goated_full
     python scripts/run_ablations.py --config configs/smoke.yaml --set eda.enabled=false
+    python scripts/run_ablations.py --config configs/driving_dil.yaml --set protocol.task_order=[idd,bdd100k,cityscapes]
 
 Teachers are shared (teachers.dir), so they are trained once and reused by every run.
 """
@@ -40,7 +41,6 @@ LOO = {
     "bn_prototypes": ["bn_layer_distill", "bn_domain_prototypes", "stats_aware_prototypes"],
     "auto_domain_routing": ["auto_domain_routing"],
     "entropy_gated_fusion": ["entropy_gated_fusion"],
-    "class_prototype_replay": ["class_prototype_replay"],
 }
 for name, comps in LOO.items():
     PRESETS[f"no_{name}"] = {c: False for c in comps}

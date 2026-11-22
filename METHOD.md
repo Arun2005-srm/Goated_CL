@@ -2,12 +2,12 @@
 
 Continual distillation for domain-incremental semantic segmentation
 (Cityscapes → BDD100K → IDD by default). It merges the strengths of two papers
-and adds three new parts:
+and adds new parts on top:
 
 | Source | What we keep | Its limitation |
 |---|---|---|
 | **CDTDD / SE2D** (Michel et al., 2026) | Sequence of teachers. The new student learns from the current teacher **and** the previous student (old-student KD on *external* data only). | (a) Every past teacher reaches the student only through a chain of students `T1→S1→S2→…`. Each hop is lossy, so in long sequences forgetting compounds (the paper's *Unseen Knowledge Forgetting*). (b) SE2D must know which samples are external to the teacher ("data-origin knowledge"), and the paper names this as a limitation. |
-| **DoSe** (Reddy et al., WACV) | Batch-norm (BN) statistics as domain prototypes, BN-prototype self-distillation, a difficulty-ranked (VoG) exemplar buffer, stochastic restore. | (a) Classic teacher→student chain: once the new student becomes the teacher, the old teacher is gone. (b) Prototype evolution is a fixed-momentum running average, `P ← mP + (1-m)b`, compared with a plain Frobenius/MSE distance. |
+| **DoSe** (Reddy et al., WACV) | Batch-norm (BN) statistics as domain prototypes, BN-prototype self-distillation, its exemplar replay (one global memory filled online by difficulty, online VoG, replayed whole every few steps), stochastic restore. | (a) Classic teacher→student chain: once the new student becomes the teacher, the old teacher is gone. (b) Prototype evolution is a fixed-momentum running average, `P ← mP + (1-m)b`, compared with a plain Frobenius/MSE distance. |
 
 ## The idea in one paragraph
 
@@ -22,11 +22,9 @@ like**. So while teacher `T_t` is available, GOATED records:
 2. **Statistics-aware BN domain prototypes.** A Kalman-filtered Gaussian belief
    over the per-image BN statistics of domain `t`, with mean, uncertainty and
    observation noise.
-3. **Gaussian class prototypes.** Mean and variance of decoder features per
-   (domain, class).
 
 At every later stage, **all past teachers keep teaching at once**, through
-their echoes. The current teacher and the old student join them. The three
+the echoes stored with the DoSe replay memory. The current teacher and the old student join them. The three
 signals are fused per pixel by confidence (entropy gating). The router that
 decides where the old student matters is **data-free**: it compares each
 image's BN statistics with the current teacher's own BN running statistics.
@@ -39,21 +37,73 @@ data-origin labels are needed.
 |---|---|---|---|
 | 1 | `teacher_kd` | Temperature KD from the current teacher `T_t` on the distillation batch | CDTDD |
 | 2 | `old_student_kd` | KD from the frozen previous student `S_{t-1}`. It applies to *external* images only (SE2D, `old_student_on: external`) or to all images (self-distillation, `all`) | CDTDD |
-| 3 | `exemplar_buffer` | Per-stage priority buffer (VoG / entropy / random), mixed into each step | DoSe |
+| 3 | `exemplar_buffer` | DoSe replay: one global memory (`size`, default 20) filled online every `update_every` steps with the hardest samples by online VoG over the student's last k checkpoints; every `replay_every` steps the whole memory is replayed as its own optimisation step | DoSe |
 | 4 | `teacher_echo` | Stores `T_t`'s top-k soft labels with each exemplar, so past teachers keep supervising | **new** |
 | 5 | `bn_layer_distill` | Per-image BN statistics of the student match the old student's (DoSe Eq. 6) | DoSe |
 | 6 | `bn_domain_prototypes` | Student BN statistics are pulled towards the prototype of the image's domain, including replayed old domains (DoSe Eq. 7) | DoSe |
 | 7 | `stats_aware_prototypes` | Replaces the running average with a Kalman/Welford estimator and a Mahalanobis distance; off falls back to DoSe's EMA + MSE | **new** |
 | 8 | `auto_domain_routing` | Soft "is this image external to `T_t`?" score from the teacher's own BN running statistics. Replaces SE2D's data-origin labels | **new** |
 | 9 | `entropy_gated_fusion` | Per-pixel confidence-weighted fusion of {current teacher, old student, echoes} into one target; off sums the KD terms with fixed weights | **new** |
-| 10 | `class_prototype_replay` | Samples features from old (domain, class) Gaussians and trains the classifier head on them, with no images needed | prototype replay |
-| 11 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student | DoSe / CoTTA |
-| 12 | `aug_pseudo_label` | CE on flip-averaged teacher pseudo-labels (DoSe Eq. 8–9) | DoSe |
-| 13 | `supervised_ce` | Ground-truth CE (turns CD into supervised DIL; off by default) | baseline |
+| 10 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student | DoSe / CoTTA |
+| 11 | `aug_pseudo_label` | CE on flip-averaged teacher pseudo-labels (DoSe Eq. 8–9) | DoSe |
+| 12 | `supervised_ce` | Ground-truth CE (turns CD into supervised DIL; off by default) | baseline |
 
 Turning off components gives the baselines as presets in `scripts/run_ablations.py`:
 KL-only, self-distillation, SE2D, DoSe-style, and the full model. A
 leave-one-out sweep is one command (`scripts/run_ablations.py`).
+
+## Models
+
+* **Teacher: ViT-B/16** (`goated/models/vit.py`, torchvision `vit_b_16`, default SWAG-E2E
+  ImageNet weights). Blocks 3/5/7/11 feed a ViTDet-style stride-4/8/16/32 pyramid
+  (deconvolutions / identity / max-pool) and a BatchNorm fusion decoder at stride 4. The
+  position embedding is interpolated to the token grid, so any input that is a multiple of
+  16 works. The decoder is deliberately BatchNorm: the data-free router reads the
+  teacher's BN running statistics, and a ViT has LayerNorm only, so the router now sees
+  the teacher's *decoder* statistics. Trained with AdamW, layer-wise lr decay 0.9, decoder
+  lr ×10, poly schedule with 1500 warm-up steps.
+* **Student: DeepLabV3-R50** (`goated/models/deeplab.py`): dilated ResNet-50 (output
+  stride 8) + torchvision's ASPP head, initialised from torchvision's COCO DeepLabV3
+  checkpoint (new classifier). `arch: deeplabv3plus` swaps in the DeepLabV3+ decoder
+  (stride-4 skip) on the same backbone and ASPP; `backbone: resnet101` and
+  `output_stride: 16` are also available. BN prototypes skip the ASPP image-pooling BN
+  (1×1 map, no spatial statistics).
+
+## DoSe replay (component 3)
+
+The memory follows DoSe. The paper PDF could not be retrieved while this was written, so
+the details below come from the authors' released code
+(github.com/dose-iitd/code-repository) and the paper's description of online VoG:
+
+* **One global memory** of `buffer.size` exemplars (20 in the DoSe release) shared by all
+  domains. There is no per-domain quota: an exemplar of any domain is evicted when a harder
+  sample arrives.
+* **Online selection.** Every `update_every` steps (5 = size/4 in the release), the incoming
+  batch is scored and offered. The memory keeps the highest scores, which are the most
+  difficult samples.
+* **Score = online Variance of Gradients.** The student's parameters of the last k
+  iterations are kept (`vog_checkpoints`, default 3). For each checkpoint we take the input
+  gradient of the logit of the currently predicted class, averaged over RGB. The score is
+  the per-pixel variance across checkpoints, averaged over the image.
+  `priority: entropy` gives the teacher-softmax-entropy score the released code uses by
+  default.
+* **Replay.** Every `replay_every` steps (10 = size/2 in the release), once the memory is
+  full, the **whole** memory is replayed as its own optimisation step. Gradients are
+  accumulated over `replay_chunk`-sized chunks.
+* **Targets for replayed images.** Each image gets its stored teacher echo (the release
+  also stores the teacher output), the live current teacher if the image belongs to the
+  current stage, and the frozen old student if it belongs to a past stage. The BN domain
+  prototype loss (Eq. 7) applies to every replayed image. The BN layer loss (Eq. 6) applies
+  to past-stage images only.
+
+## A100 sizing
+
+The run uses one A100 (40 GB, `gpu.py` pins one GPU), with bf16 autocast, TF32, cuDNN
+autotuning and fused AdamW. `scripts/estimate_memory.py` measures the parameters and the
+activation memory autograd saves per image at the configured resolution. It is a
+bf16-autocast measurement on CPU, so it excludes allocator fragmentation and cuDNN
+workspaces; keep about 20% headroom. The batch sizes in `base.yaml` come from those
+numbers.
 
 ## Statistics-aware prototype evolution (component 7)
 
@@ -130,10 +180,9 @@ collapsed the final stage.
    domain. The router computes the KL divergence between an image's BN
    statistics and the teacher's running statistics, calibrated on the teacher's
    own domain. This answers SE2D's "requires data-origin knowledge" limitation.
-4. **Representation anchoring at two levels.** BN-prototype losses keep
-   low-level feature statistics of old domains in place (DoSe's insight). Class
-   Gaussian replay keeps the classifier boundaries for old-domain feature
-   distributions. Both are cheap and need no stored teacher.
+4. **Representation anchoring.** BN-prototype losses keep low-level feature
+   statistics of old domains in place (DoSe's insight). The DoSe memory replays
+   the hardest old-domain images with their teacher echoes.
 5. **Every addition is optional and isolated.** If a part does not help on your
    data, the ablation shows it directly.
 
@@ -142,12 +191,11 @@ collapsed the final stage.
 * This is a research hypothesis with a working implementation. It is **not** a
   validated result. The numbers come from running the ablations.
 * Echoes hold soft labels for buffer images only. Coverage of old domains is
-  bounded by the buffer size: 20 images per stage by default, configurable.
-* Class Gaussian prototypes live in the student's feature space, which drifts.
-  The BN anchoring reduces that drift but does not remove it, so the default
-  weight is small.
-* The router assumes the teacher has BatchNorm layers. All bundled encoders
-  have them. ViT/LayerNorm teachers would need a different prototype source.
+  bounded by the DoSe memory: 20 images in total by default (shared by all
+  domains), configurable with `hparams.buffer.size`.
+* The router reads BatchNorm running statistics. The ViT-B/16 teacher has
+  BatchNorm only in its decoder, so routing is based on decoder statistics, not
+  on the transformer's token statistics. Check `routing_mean_external_score`.
 * **The router is weak for multi-domain teachers.** If a teacher was trained on
   two domains, its BN running stats describe a *mixture*. In the smoke test the
   calibration spread was wide, and the external domain scored 0.03 while an
@@ -159,7 +207,9 @@ collapsed the final stage.
 ## Smoke-test evidence (synthetic, NOT a result)
 
 Setup: three synthetic domains (sunny → foggy → night), tiny random-init
-CNNs, 8 epochs per stage, one seed. This checks that the parts work and
+CNNs (the encoders used before the switch to ViT-B/16 + DeepLabV3-R50, and the
+earlier per-stage buffer with Gaussian replay), 8 epochs per stage, one seed.
+These numbers predate the current models and replay and have not been re-run. This checks that the parts work and
 interact sanely. It says nothing about Cityscapes/BDD/IDD.
 
 | run | sunny | foggy | night | avg mIoU | forgetting |

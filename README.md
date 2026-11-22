@@ -4,7 +4,8 @@ Continual distillation for domain-incremental semantic segmentation. It combines
 **CDTDD/SE2D** (a sequence of teachers plus the old student) and **DoSe** (BN
 prototypes plus a difficulty-ranked replay buffer), and adds teacher echoes,
 statistics-aware prototypes, data-free external-data routing and entropy-gated
-fusion. The method and the reasons it should work are in **[METHOD.md](METHOD.md)**.
+fusion. Teacher: **ViT-B/16**. Student: **DeepLabV3-R50** (switchable to DeepLabV3+).
+Replay: the **DoSe** memory. The method and the reasons it should work are in **[METHOD.md](METHOD.md)**.
 
 Default protocol: **Cityscapes → BDD100K → IDD**, with one teacher per domain.
 Each teacher is unavailable after its stage.
@@ -42,6 +43,13 @@ python scripts/run_ablations.py --config configs/driving_dil.yaml # baselines + 
 Use `--only validate|eda|teachers` to stop early and `--resume runs/.../last.pt` to
 continue a run.
 
+**Task order.** `protocol.task_order` sets the order in which the stages (tasks) are
+trained: `null` (as listed), `reverse`, `random` (seeded by `protocol.order_seed`) or an
+explicit list such as `[idd, cityscapes, bdd100k]`. A subset trains only those tasks.
+On the command line, use `--order idd,cityscapes,bdd100k`. Teachers are stored per
+domain, so every order reuses the same teachers. A resumed run must keep the order of the
+stages already finished.
+
 **Every run gets its own folder**: `<output_dir>/<YYYYmmdd-HHMMSS>[_<name>]`, e.g.
 `runs/driving_dil_strong/goated_full/20261118-140512_strict`. Add `--name <tag>` to label it.
 `--resume <run>/last.pt` continues inside that run's folder. Teachers are *not* per run: they
@@ -63,8 +71,10 @@ To add any other dataset, write a YAML file with `root`, `label_map` (or
 report lists any raw label value that the map sends to *ignore*, so you can
 check a mapping on the first run.
 
-**Hardware.** The defaults (ResNet-50 teacher, MobileNetV3 student, 384×768,
-batch 4, AMP) fit a 4 GB GPU. For 2K images, set `data.cache.enabled: true`. It
+**Hardware.** The defaults target one A100 of a DGX A100 (ViT-B/16 teacher, batch 16;
+DeepLabV3-R50 student at output stride 8, batch 8; 384×768; bf16; TF32). See *A100 sizing*
+in METHOD.md and `python scripts/estimate_memory.py --config <cfg>`. On 80 GB A100s, double
+`teachers.batch_size` and `loader.batch_size`. For 2K images, set `data.cache.enabled: true`. It
 resizes everything once to `data.cache.size`, which makes loading much faster.
 
 ## Modular components (ablations)
@@ -78,10 +88,9 @@ builds no buffers, runs no forward pass and adds no loss.
 | `teacher_kd` | CDTDD | `stats_aware_prototypes` | new |
 | `old_student_kd` | CDTDD / SE2D | `auto_domain_routing` | new |
 | `exemplar_buffer` | DoSe | `entropy_gated_fusion` | new |
-| `teacher_echo` | new | `class_prototype_replay` | prototype replay |
-| `bn_layer_distill` | DoSe | `stochastic_restore` | DoSe / CoTTA |
-| `bn_domain_prototypes` | DoSe | `aug_pseudo_label` | DoSe |
-| `supervised_ce` | baseline | | |
+| `teacher_echo` | new | `stochastic_restore` | DoSe / CoTTA |
+| `bn_layer_distill` | DoSe | `aug_pseudo_label` | DoSe |
+| `bn_domain_prototypes` | DoSe | `supervised_ce` | baseline |
 
 ```bash
 python train.py --config configs/driving_dil.yaml --set components.teacher_echo=false --set output_dir=runs/no_echo
@@ -110,12 +119,12 @@ Every epoch, both for the teachers and for each distillation stage, prints:
 ```
 [bdd100k] ep[3/10]: train loss 1.9510 acc 86.32 (teacher-agree 49.52)
     val   loss 0.8228 acc 87.71 | mIoU 40.98 | mF1 45.00 | bIoU 3.78
-    loss terms: kd_current=1.22 kd_replay=0.22 bn_domain=0.26 bn_layer=0.21 class_proto=0.04
+    loss terms: kd_current=1.22 bn_domain=0.26 kd_replay=0.22 bn_domain_replay=0.25 bn_layer_replay=0.21
     val mIoU per seen domain: cityscapes=43.83, bdd100k=40.98 | avg 42.40
     forgetting so far: avg 2.37 | cityscapes=2.37
     BWT so far: avg -1.43 | cityscapes=-1.43
     router external score: bdd100k=0.052
-    buffer: 40 exemplars over 1 stage(s)
+    DoSe memory: 20/20 exemplars {'cityscapes': 7, 'bdd100k': 13}, 41 replay steps this epoch
     lr / time: 2.23e-04 / 95s
     class            IoU      F1    bIoU
     road           86.75   92.90    7.54

@@ -118,7 +118,8 @@ def make_loader(cfg, records, transform_key, shuffle, batch_size=None, drop_last
                     Compose(cfg["transforms"][transform_key], cfg["ignore_index"]),
                     len(cfg["classes"]), cfg["ignore_index"])
     lc = cfg["loader"]
+    nw = lc["num_workers"]
+    extra = {"prefetch_factor": lc.get("prefetch_factor", 2), "persistent_workers": True} if nw > 0 else {}
     return DataLoader(ds, batch_size=batch_size or lc["batch_size"], shuffle=shuffle,
-                      num_workers=lc["num_workers"], pin_memory=lc.get("pin_memory", False) and torch.cuda.is_available(),
-                      drop_last=drop_last and len(ds) > (batch_size or lc["batch_size"]),
-                      persistent_workers=lc["num_workers"] > 0)
+                      num_workers=nw, pin_memory=lc.get("pin_memory", False) and torch.cuda.is_available(),
+                      drop_last=drop_last and len(ds) > (batch_size or lc["batch_size"]), **extra)

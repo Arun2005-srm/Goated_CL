@@ -8,7 +8,7 @@ sys.path.insert(0, str(ROOT))
 
 from goated.config import COMPONENTS, load_config, validate, build_stages  # noqa: E402
 from goated.components.losses import fuse, kd_loss, soften  # noqa: E402
-from goated.components.memory import ExemplarBuffer  # noqa: E402
+from goated.components.memory import DoSeReplayBuffer, OnlineVoG  # noqa: E402
 from goated.components.prototypes import DomainPrototypeBank, layer_distance  # noqa: E402
 from goated.engine.common import confusion, metrics_from_confusion  # noqa: E402
 from goated.engine.distill import GoatedDistiller  # noqa: E402
@@ -46,9 +46,9 @@ def test_disabled_components_build_nothing(tmp_path):
     off = [f"components.{k}=false" for k in COMPONENTS if k != "teacher_kd"]
     c = validate(cfg(*off, f"output_dir={tmp_path.as_posix()}"))
     d = GoatedDistiller(c, {}, torch.device("cpu"), {})
-    assert d.bank is None and d.buffer is None and d.cbank is None
+    assert d.bank is None and d.buffer is None
     full = GoatedDistiller(validate(cfg(f"output_dir={tmp_path.as_posix()}")), {}, torch.device("cpu"), {})
-    assert full.bank is not None and full.buffer is not None and full.cbank is not None
+    assert full.bank is not None and full.buffer is not None
 
 
 def test_stats_aware_gain_is_lower_for_noisy_channels():
@@ -91,19 +91,82 @@ def test_layer_distance_zero_for_identical_stats():
 
 
 def test_echo_roundtrip_exact_when_topk_covers_classes():
-    buf = ExemplarBuffer(per_stage=4, topk=5, stride=1, store_labels=False)
+    buf = DoSeReplayBuffer(size=4, topk=5, stride=1, store_labels=False)
     p = torch.softmax(torch.randn(2, 5, 4, 4), 1)
     buf.offer("s", torch.randn(2, 3, 4, 4), [0, 0], [1.0, 2.0], teacher_p1=p)
-    out = buf.sample(2, (4, 4), "cpu")
+    out, = buf.chunks(4, (4, 4), "cpu")
     assert out["echo"].shape == (2, 5, 4, 4)
     assert torch.allclose(out["echo"].sum(1), torch.ones(2, 4, 4), atol=1e-3)
 
 
-def test_buffer_keeps_highest_priority():
-    buf = ExemplarBuffer(per_stage=2, topk=3, stride=1, store_labels=False)
-    buf.offer("s", torch.randn(4, 3, 4, 4), [0] * 4, [0.1, 0.9, 0.5, 0.2])
-    assert sorted(e["priority"] for e in buf.buckets["s"]) == [0.5, 0.9]
+def test_dose_buffer_is_global_and_keeps_hardest():
+    buf = DoSeReplayBuffer(size=3, topk=3, stride=1, store_labels=False)
+    buf.offer("a", torch.randn(3, 3, 4, 4), [0] * 3, [0.1, 0.9, 0.5])
+    buf.offer("b", torch.randn(2, 3, 4, 4), [1] * 2, [0.2, 0.7])     # 0.7 evicts 0.1 across stages
+    assert sorted(e["priority"] for e in buf.items) == [0.5, 0.7, 0.9]
+    assert buf.full() and {e["stage"] for e in buf.items} == {"a", "b"}
 
+
+def test_dose_replay_chunks_cover_memory_without_singletons():
+    buf = DoSeReplayBuffer(size=7, topk=3, stride=1, store_labels=False)
+    buf.offer("a", torch.randn(7, 3, 4, 4), [0] * 7, list(range(7)))
+    sizes = [c["image"].shape[0] for c in buf.chunks(3, (4, 4), "cpu")]
+    assert sum(sizes) == 7 and min(sizes) >= 2
+
+
+def test_online_vog_zero_for_identical_checkpoints_and_positive_otherwise():
+    torch.manual_seed(0)
+    m = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, padding=1))
+    vog = OnlineVoG(m, 2)
+    x = torch.randn(2, 3, 5, 5)
+    vog.snapshot()
+    vog.snapshot()
+    assert torch.allclose(vog.scores(x, torch.autocast("cpu", enabled=False)), torch.zeros(2))
+    with torch.no_grad():
+        m[0].weight.add_(torch.randn_like(m[0].weight))
+    vog.snapshot()
+    assert (vog.scores(x, torch.autocast("cpu", enabled=False)) > 0).all()
+
+
+@pytest.mark.parametrize("order,expect", [
+    (None, ["sunny", "foggy", "night"]),
+    ("reverse", ["night", "foggy", "sunny"]),
+    ("[night,sunny,foggy]", ["night", "sunny", "foggy"]),
+    ("[foggy,night]", ["foggy", "night"]),
+])
+def test_task_order(order, expect):
+    c = cfg(*([f"protocol.task_order={order}"] if order else []))
+    assert [s["name"] for s in build_stages(validate(c))] == expect
+
+
+def test_task_order_random_is_seeded_permutation():
+    a = [s["name"] for s in build_stages(cfg("protocol.task_order=random", "protocol.order_seed=3"))]
+    b = [s["name"] for s in build_stages(cfg("protocol.task_order=random", "protocol.order_seed=3"))]
+    assert a == b and sorted(a) == ["foggy", "night", "sunny"]
+
+
+@pytest.mark.parametrize("order", ["[sunny,sunny]", "[rainy]", "sideways"])
+def test_task_order_invalid(order):
+    with pytest.raises(ValueError):
+        validate(cfg(f"protocol.task_order={order}"))
+
+
+def test_old_encoder_specs_are_rejected():
+    from goated.models.segmenter import build_model
+    with pytest.raises(ValueError):
+        build_model({"encoder": "resnet50"}, 4)
+
+
+def test_models_shapes_and_interchangeable_student():
+    from goated.models.segmenter import build_model
+    x = torch.randn(2, 3, 64, 128)
+    t = build_model({"arch": "vit_b_16", "pretrained": False, "width": 32}, 4).eval()
+    logits, f = t(x, return_features=True)
+    assert logits.shape == (2, 4, 16, 32) and f.shape[1] == 32
+    assert any(isinstance(m, torch.nn.BatchNorm2d) for m in t.modules())   # the router needs BN
+    for arch, stride in (("deeplabv3", 8), ("deeplabv3plus", 4)):
+        s = build_model({"arch": arch, "backbone": "resnet50", "pretrained": "none", "width": 32}, 4).eval()
+        assert s(x).shape == (2, 4, 64 // stride, 128 // stride)
 
 def test_fusion_prefers_confident_source():
     C = 4
@@ -128,11 +191,11 @@ def test_miou_known_values():
 
 # ---------------------------------------------------------------------- teacher access guard
 def _guard_cfg(tmp_path, *sets):
-    from goated.models.segmenter import Segmenter
+    from goated.models.segmenter import build_model
     c = validate(cfg(f"output_dir={tmp_path.as_posix()}", f"teachers.dir={(tmp_path / 't').as_posix()}", *sets))
     (tmp_path / "t").mkdir()
     for d in c["domain_order"]:
-        m = Segmenter(c["models"]["teacher"], len(c["classes"]))
+        m = build_model(c["models"]["teacher"], len(c["classes"]))
         torch.save({"model": m.state_dict(), "model_spec": c["models"]["teacher"]}, tmp_path / "t" / f"{d}.pt")
     return c
 

@@ -33,7 +33,7 @@ from goated.data.discovery import discover_all  # noqa: E402
 from goated.data.eda import colorize  # noqa: E402
 from goated.engine.common import amp_ctx, boundary_stats, confusion, get_device, metrics_from_confusion  # noqa: E402
 from goated.engine.teachers import load_teacher, teacher_path  # noqa: E402
-from goated.models.segmenter import Segmenter  # noqa: E402
+from goated.models.segmenter import build_model  # noqa: E402
 
 import matplotlib  # noqa: E402
 matplotlib.use("Agg")
@@ -320,7 +320,7 @@ def build_models(cfg, run, device):
     for i, s in enumerate(stages):
         p = run / f"student_stage_{i + 1:02d}.pt"
         if p.exists():
-            m = Segmenter({**cfg["models"]["student"], "pretrained": False}, C)
+            m = build_model({**cfg["models"]["student"], "pretrained": "none"}, C)
             m.load_state_dict(torch.load(p, map_location="cpu", weights_only=True))
             models[f"student@{s['name']}"] = m.to(device).eval()
         else:

@@ -8,8 +8,9 @@ import torch.nn.functional as F
 
 from ..config import build_stages, teacher_domains
 from ..data.dataset import make_loader
-from ..models.segmenter import Segmenter
-from .common import Meter, amp_ctx, build_optimizer, build_scheduler, evaluate, format_epoch, write_json
+from ..models.segmenter import build_model
+from .common import (Meter, amp_ctx, build_optimizer, build_scheduler, evaluate, format_epoch, make_scaler,
+                     trainable, write_json)
 
 
 def teacher_path(cfg, name):
@@ -21,13 +22,24 @@ def load_teacher(cfg, name, device):
     path = teacher_path(cfg, name)
     ck = torch.load(path, map_location="cpu", weights_only=False)
     spec = ck.get("model_spec", cfg["models"]["teacher"])
+    check_teacher_spec(cfg, spec, path)
     spec = {**spec, "pretrained": False}
-    model = Segmenter(spec, len(cfg["classes"]))
+    model = build_model(spec, len(cfg["classes"]))
     model.load_state_dict(ck["model"])
     model.to(device).eval()
     for p in model.parameters():
         p.requires_grad_(False)
     return model
+
+
+def check_teacher_spec(cfg, spec, path):
+    """A teacher checkpoint must have the configured architecture (old ResNet/MobileNet/tiny
+    teachers cannot be reused after the move to ViT-B/16)."""
+    want = cfg["models"]["teacher"].get("arch")
+    have = spec.get("arch", spec.get("encoder"))
+    if have != want:
+        raise ValueError(f"Teacher checkpoint {path} was built with '{have}', config wants '{want}'. "
+                         f"Point teachers.dir to a new folder (or set teachers.retrain: true) to train new teachers.")
 
 
 def seg_loss(logits, y, ign, weight=None, kind="ce", label_smoothing=0.0, ohem_thresh=0.7, ohem_min_kept=0.1):
@@ -54,12 +66,14 @@ def _train_one(cfg, name, splits, device):
     doms = teacher_domains(cfg, name)
     train_rows = [r for d in doms for r in splits[d]["train"]]
     val_rows = [r for d in doms for r in splits[d].get("val", [])]
-    model = Segmenter(cfg["models"]["teacher"], len(cfg["classes"])).to(device)
+    model = build_model(cfg["models"]["teacher"], len(cfg["classes"])).to(device)
     loader = make_loader(cfg, train_rows, "train", shuffle=True, batch_size=tc.get("batch_size"), drop_last=True)
     val_loader = make_loader(cfg, val_rows, "eval", shuffle=False) if val_rows else None
-    opt = build_optimizer(model.parameters(), tc)
+    groups = model.param_groups(tc)
+    params = trainable(groups)
+    opt = build_optimizer(groups, tc)
     sched = build_scheduler(opt, tc, tc["epochs"] * len(loader))
-    scaler = torch.amp.GradScaler(enabled=tc.get("amp", True) and device.type == "cuda")
+    scaler = make_scaler(tc.get("amp", True), device)
     ign = cfg["ignore_index"]
     cw = torch.tensor(tc["class_weights"], device=device) if tc.get("class_weights") else None
     best, best_state, log = -1.0, None, []
@@ -79,7 +93,7 @@ def _train_one(cfg, name, splits, device):
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), tc.get("grad_clip", 5.0))
+            torch.nn.utils.clip_grad_norm_(params, tc.get("grad_clip", 5.0))
             scaler.step(opt)
             scaler.update()
             sched.step()

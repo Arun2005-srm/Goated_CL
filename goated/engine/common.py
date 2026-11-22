@@ -20,17 +20,54 @@ def get_device(cfg):
     d = cfg.get("device", "auto")
     if d != "cpu" and torch.cuda.is_available() and torch.cuda.device_count() != 1:
         raise RuntimeError(f"Expected exactly one visible GPU, found {torch.cuda.device_count()}")
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu") if d == "auto" else torch.device(d)
+    set_precision(cfg)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if d == "auto" else torch.device(d)
+    if dev.type == "cuda":
+        perf = cfg.get("performance") or {}
+        # A100: TF32 tensor cores for the fp32 parts, cuDNN autotuning for fixed-size crops.
+        torch.backends.cuda.matmul.allow_tf32 = bool(perf.get("tf32", True))
+        torch.backends.cudnn.allow_tf32 = bool(perf.get("tf32", True))
+        torch.backends.cudnn.benchmark = bool(perf.get("cudnn_benchmark", True))
+    return dev
+
+
+_AMP = {"dtype": torch.bfloat16}
+
+
+def set_precision(cfg):
+    """performance.amp_dtype: bf16 (A100 default: fp32 range, no loss scaling) | fp16."""
+    name = (cfg.get("performance") or {}).get("amp_dtype", "bf16")
+    if name not in ("bf16", "fp16"):
+        raise ValueError("performance.amp_dtype must be bf16 or fp16")
+    _AMP["dtype"] = torch.bfloat16 if name == "bf16" else torch.float16
 
 
 def build_optimizer(params, oc):
+    """`params`: an iterable of tensors, or parameter groups {params, lr_mult, no_weight_decay}
+    (models' `param_groups`). Each group gets lr = oc.lr * lr_mult; LambdaLR then scales every
+    group by the same schedule factor."""
+    params = list(params)
+    wd = oc.get("weight_decay", 0.01 if oc.get("optimizer", "adamw") == "adamw" else 0.0)
+    if params and isinstance(params[0], dict):
+        groups = [{"params": g["params"], "lr": oc["lr"] * g.get("lr_mult", 1.0),
+                   "weight_decay": 0.0 if g.get("no_weight_decay") else wd} for g in params]
+    else:
+        groups = [{"params": params, "lr": oc["lr"], "weight_decay": wd}]
     name = oc.get("optimizer", "adamw")
     if name == "sgd":
-        return torch.optim.SGD(params, lr=oc["lr"], momentum=oc.get("momentum", 0.9),
-                               weight_decay=oc.get("weight_decay", 0.0), nesterov=True)
+        return torch.optim.SGD(groups, lr=oc["lr"], momentum=oc.get("momentum", 0.9), nesterov=True)
     if name == "adam":
-        return torch.optim.Adam(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.0))
-    return torch.optim.AdamW(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.01))
+        return torch.optim.Adam(groups, lr=oc["lr"])
+    return torch.optim.AdamW(groups, lr=oc["lr"], betas=tuple(oc.get("betas", (0.9, 0.999))),
+                             fused=torch.cuda.is_available() and all(p.is_cuda for g in groups for p in g["params"]))
+
+
+def trainable(params_or_groups):
+    """Flat list of tensors from build_optimizer input (for grad clipping)."""
+    items = list(params_or_groups)
+    if items and isinstance(items[0], dict):
+        return [p for g in items for p in g["params"]]
+    return items
 
 
 def build_scheduler(opt, oc, total_steps):
@@ -47,7 +84,12 @@ def build_scheduler(opt, oc, total_steps):
 
 
 def amp_ctx(enabled, device):
-    return torch.autocast(device_type=device.type, dtype=torch.float16, enabled=enabled and device.type == "cuda")
+    return torch.autocast(device_type=device.type, dtype=_AMP["dtype"], enabled=enabled and device.type == "cuda")
+
+
+def make_scaler(enabled, device):
+    """Loss scaling is only needed for fp16; bf16 has the fp32 exponent range."""
+    return torch.amp.GradScaler(enabled=enabled and device.type == "cuda" and _AMP["dtype"] == torch.float16)
 
 
 def confusion(pred, target, C, ignore):

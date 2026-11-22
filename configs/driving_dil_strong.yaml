@@ -1,9 +1,10 @@
 # Stronger teachers + longer, augmented distillation for Cityscapes -> BDD100K -> IDD.
+# (Teacher notes below are from the earlier ResNet-50 teachers; the teacher is now ViT-B/16.)
 # Built from what the first driving_dil run showed (see runs/.../train.log):
 #   * Teachers (test mIoU 66.5 / 57.5 / 69.5) were weakest on rare/thin classes
 #     (bus 38 on CS, train/motorcycle/bicycle 16-19 on BDD, traffic light 23-41), and the BDD
 #     teacher's val loss rose from epoch ~8 while train loss kept falling (over-confident).
-#     -> batch 8 (BN statistics from 4 crops are noisy), scale aug 0.5-2.0, OHEM, label smoothing.
+#     -> scale aug 0.5-2.0, OHEM, label smoothing (batch 16 on the A100, see base.yaml).
 #   * The student lost 12 mIoU points to its teacher already at stage 1 (54.2 vs 66.5), before any
 #     forgetting, and its val mIoU was still climbing at epoch 10.
 #     -> more distillation epochs (stage 1 longest), scale/crop aug for distillation,
@@ -15,11 +16,8 @@ extends: driving_dil.yaml
 output_dir: runs/driving_dil_strong/goated_full   # each run goes to <output_dir>/<timestamp>[_name]
 
 teachers:
-  dir: runs/driving_dil_strong/teachers   # new teachers; the old ones are kept untouched
-  epochs: 60
-  batch_size: 8
-  lr: 0.01
-  warmup_steps: 500
+  dir: runs/driving_dil_strong/teachers_vitb16   # ViT-B/16 teachers; the old ResNet ones are kept untouched
+  epochs: 80
   loss: ohem
   label_smoothing: 0.05
 

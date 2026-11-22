@@ -3,6 +3,7 @@
     python train.py --config configs/driving_cs_bdd_idd.yaml
     python train.py --config configs/smoke.yaml --set components.teacher_echo=false
     python train.py --config configs/driving_cs_bdd_idd.yaml --only eda
+    python train.py --config configs/driving_dil.yaml --order idd,cityscapes,bdd100k   # task order
 """
 import argparse
 from datetime import datetime
@@ -34,10 +35,16 @@ def main():
                    help="stop after this phase (distill = full run)")
     p.add_argument("--resume", help="path to a last.pt of the same run (continues in that run's folder)")
     p.add_argument("--name", default="", help="optional tag appended to the run folder name")
+    p.add_argument("--order", default=None, metavar="A,B,C|reverse|random",
+                   help="task (stage) training order; same as --set protocol.task_order=[A,B,C]")
     p.add_argument("--exact-output-dir", action="store_true",
                    help="write directly into output_dir (no timestamped sub-folder); used by run_ablations.py")
     a = p.parse_args()
-    cfg = validate(load_config(a.config, a.set))
+    sets = list(a.set)
+    if a.order:
+        keyword = a.order in ("reverse", "random", "as_listed")
+        sets.append(f"protocol.task_order={a.order if keyword else '[' + a.order + ']'}")
+    cfg = validate(load_config(a.config, sets))
     pin_single_gpu(cfg)  # before torch touches CUDA: this process sees exactly one GPU
     from goated.pipeline import run
     cfg["output_dir"] = run_dir(cfg["output_dir"], a)

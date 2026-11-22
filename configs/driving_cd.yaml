@@ -12,7 +12,7 @@ extends: driving_dil.yaml
 output_dir: runs/driving_cd/goated_full
 
 teachers:
-  dir: runs/driving_cd/teachers
+  dir: runs/driving_cd/teachers_vitb16
   shared_domains: [cityscapes]
   per_teacher:
     cs_bdd: {train_on: [cityscapes, bdd100k]}

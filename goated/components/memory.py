@@ -1,41 +1,82 @@
-"""Exemplar buffer with teacher echoes (components 3, 4), Gaussian class prototypes (10)
-and stochastic restore (11)."""
-import random
+"""DoSe exemplar replay (component 3), teacher echoes stored with it (4) and stochastic restore (11).
+
+DoSe replay (Reddy et al., WACV 2024; authors' code github.com/dose-iitd/code-repository):
+  * ONE global memory of `size` exemplars (default 20), shared by all domains seen so far.
+  * Selection is ONLINE: every `update_every` steps the incoming batch is scored and offered;
+    the memory keeps the highest-priority (most difficult) samples.
+  * Difficulty = online Variance of Gradients (VoG): input gradients of the predicted-class
+    logit are taken under the student's weights of the previous k iterations, and the
+    per-pixel variance across those k checkpoints is averaged over the image.
+    (`priority: entropy` is the teacher-softmax-entropy score of the released code.)
+  * Every `replay_every` steps, once the memory is full, the WHOLE memory is replayed as its
+    own optimisation step (DoSe replays the buffer, it does not mix a few images per batch).
+Each exemplar stores the image, its domain, the priority and, when `teacher_echo` is on, the
+top-k soft output of the teacher that saw it (DoSe stores the teacher output as well)."""
+from collections import deque
 import torch
 import torch.nn.functional as F
 
 
-def vog_scores(models, x):
-    """Variance of input gradients across models (DoSe Sec. 3.3, two checkpoints).
-    Per image: mean over pixels of std across models of d(sum max-logit)/dx."""
-    grads = []
-    for m in models:
+# --------------------------------------------------------------------------- difficulty scores
+class OnlineVoG:
+    """Keeps the student's parameters of the last k iterations; `scores(model, x)` returns the
+    per-image VoG over those k checkpoints (DoSe: VoG extended to the online setting)."""
+
+    def __init__(self, model, k):
+        if k < 2:
+            raise ValueError("buffer.vog_checkpoints must be >= 2 (variance needs two checkpoints)")
+        self.k = k
+        self.snaps = deque(maxlen=k)
+        self.model = model
+
+    @torch.no_grad()
+    def snapshot(self):
+        self.snaps.append({n: p.detach().clone() for n, p in self.model.named_parameters()})
+
+    def ready(self):
+        return len(self.snaps) == self.k
+
+    def scores(self, x, amp_ctx):
+        from torch.func import functional_call
+        m = self.model
         was = m.training
         m.eval()
-        xi = x.detach().clone().requires_grad_(True)
-        with torch.enable_grad():
-            score = m(xi).float().max(1).values.sum()
+        buffers = dict(m.named_buffers())
+        with torch.no_grad(), amp_ctx:
+            cls = m(x).argmax(1, keepdim=True)  # predicted class under the current weights
+        grads = []
+        for snap in self.snaps:
+            xi = x.detach().clone().requires_grad_(True)
+            with torch.enable_grad(), amp_ctx:
+                logits = functional_call(m, {**snap, **buffers}, (xi,))
+                score = logits.float().gather(1, cls).sum()
             g, = torch.autograd.grad(score, xi)
+            grads.append(g.float().mean(1))  # channel-averaged input gradient [B,H,W]
+            del logits, score
         m.train(was)
-        grads.append(g.abs().mean(1))  # channel-pooled gradient magnitude map [B,H,W]
-    G = torch.stack(grads)
-    return G.std(0, unbiased=False).flatten(1).mean(1)
+        G = torch.stack(grads)                          # [k,B,H,W]
+        return G.var(0, unbiased=False).flatten(1).mean(1)
 
 
 def entropy_scores(p1):
+    """Mean per-pixel softmax entropy of the teacher (priority of the released DoSe code)."""
     return -(p1 * torch.log(p1.clamp_min(1e-8))).sum(1).flatten(1).mean(1)
 
 
-class ExemplarBuffer:
-    """Per-stage buckets of the highest-priority images. With echoes, each entry also stores
-    the stage teacher's top-k T=1 probabilities, pooled to 1/stride of the input."""
+# --------------------------------------------------------------------------- memory
+class DoSeReplayBuffer:
+    """Global fixed-size memory; a new sample replaces the lowest-priority entry if it is harder."""
 
-    def __init__(self, per_stage, topk, stride, store_labels):
-        self.cap, self.topk, self.stride, self.store_labels = per_stage, topk, stride, store_labels
-        self.buckets = {}
+    def __init__(self, size, topk, stride, store_labels):
+        self.cap, self.topk, self.stride, self.store_labels = size, topk, stride, store_labels
+        self.items = []
+        self.offered = self.inserted = 0
 
     def __len__(self):
-        return sum(len(b) for b in self.buckets.values())
+        return len(self.items)
+
+    def full(self):
+        return len(self.items) >= self.cap
 
     def _compress(self, p1, size):
         h, w = max(1, size[0] // self.stride), max(1, size[1] // self.stride)
@@ -45,18 +86,20 @@ class ExemplarBuffer:
         return vals.half().cpu(), idx.to(torch.int16).cpu(), p.shape[1]
 
     def offer(self, stage, images, domains, priorities, teacher_p1=None, labels=None):
-        bucket = self.buckets.setdefault(stage, [])
         echo = self._compress(teacher_p1, images.shape[-2:]) if teacher_p1 is not None else None
         for i in range(images.shape[0]):
             pr = float(priorities[i])
-            if len(bucket) >= self.cap:
-                j = min(range(len(bucket)), key=lambda t: bucket[t]["priority"])
-                if pr <= bucket[j]["priority"]:
+            self.offered += 1
+            if self.full():
+                j = min(range(len(self.items)), key=lambda t: self.items[t]["priority"])
+                if pr <= self.items[j]["priority"]:
                     continue
-                bucket.pop(j)
-            bucket.append({
+                self.items.pop(j)
+            self.inserted += 1
+            self.items.append({
                 "image": images[i].detach().half().cpu(),
                 "domain": int(domains[i]),
+                "stage": stage,
                 "priority": pr,
                 "echo": (echo[0][i], echo[1][i], echo[2]) if echo else None,
                 "label": labels[i].to(torch.uint8).cpu() if (labels is not None and self.store_labels) else None,
@@ -71,17 +114,23 @@ class ExemplarBuffer:
         p.scatter_(0, idx, vals)
         return p / p.sum(0, keepdim=True).clamp_min(1e-8)
 
-    def sample(self, n, size, device, exclude=()):
-        keys = [k for k, b in self.buckets.items() if b and k not in exclude]
-        if not keys:
-            return None
-        src = [random.choice(keys) for _ in range(n)]
-        picks = [random.choice(self.buckets[k]) for k in src]
+    def chunks(self, chunk, size, device):
+        """The whole memory in order, as batches of at most `chunk` (never a batch of 1, which
+        BatchNorm cannot train on)."""
+        n = len(self.items)
+        if n == 0:
+            return []
+        bounds = list(range(0, n, chunk)) + [n]
+        if len(bounds) > 2 and bounds[-1] - bounds[-2] == 1:
+            bounds.pop(-2)
+        return [self._collate(self.items[a:b], size, device) for a, b in zip(bounds[:-1], bounds[1:])]
+
+    def _collate(self, picks, size, device):
         imgs = torch.stack([F.interpolate(e["image"].float()[None], size=size, mode="bilinear",
                                           align_corners=False)[0] if e["image"].shape[-2:] != tuple(size)
                             else e["image"].float() for e in picks]).to(device)
         out = {"image": imgs, "domain": torch.tensor([e["domain"] for e in picks], device=device),
-               "stages": src}  # which stage buckets (and so which past teachers' echoes) were replayed
+               "stages": [e["stage"] for e in picks]}
         if all(e["echo"] is not None for e in picks):
             ps = [self._expand(*e["echo"]) for e in picks]
             hw = ps[0].shape[-2:]
@@ -94,65 +143,19 @@ class ExemplarBuffer:
         return out
 
     def state_dict(self):
-        return {"buckets": self.buckets}
+        return {"items": self.items, "offered": self.offered, "inserted": self.inserted}
 
     def load_state_dict(self, sd):
-        self.buckets = sd["buckets"]
+        self.items, self.offered, self.inserted = sd["items"], sd["offered"], sd["inserted"]
 
     def summary(self):
-        return {k: {"size": len(b), "min_priority": min((e["priority"] for e in b), default=None)}
-                for k, b in self.buckets.items()}
-
-
-class ClassGaussianBank:
-    """Welford mean/variance of decoder features per (domain, class). Replay draws
-    z ~ N(mu, diag var) and trains the classifier head to keep old-domain decision regions."""
-
-    def __init__(self, num_classes, max_pixels=512, min_count=50):
-        self.C, self.max_pixels, self.min_count = num_classes, max_pixels, min_count
-        self.state = {}
-
-    @torch.no_grad()
-    def update(self, domain, feats, labels, ignore):
-        f = feats.detach().float().permute(0, 2, 3, 1).reshape(-1, feats.shape[1])
-        y = F.interpolate(labels[:, None].float(), size=feats.shape[-2:], mode="nearest").long().flatten()
-        st = self.state.setdefault(domain, {})
-        for c in y.unique().tolist():
-            if c == ignore or c >= self.C:
-                continue
-            fc = f[y == c]
-            if len(fc) > self.max_pixels:
-                fc = fc[torch.randperm(len(fc), device=fc.device)[: self.max_pixels]]
-            fc = fc.cpu()
-            s = st.setdefault(c, {"n": 0, "mean": torch.zeros(f.shape[1]), "M2": torch.zeros(f.shape[1])})
-            nb, mb = len(fc), fc.mean(0)
-            d = mb - s["mean"]
-            tot = s["n"] + nb
-            s["mean"] += d * nb / tot
-            s["M2"] += ((fc - mb) ** 2).sum(0) + d ** 2 * s["n"] * nb / tot
-            s["n"] = tot
-
-    def sample(self, domains, per_class, device):
-        zs, ys = [], []
-        for d in domains:
-            for c, s in self.state.get(d, {}).items():
-                if s["n"] < self.min_count:
-                    continue
-                std = (s["M2"] / (s["n"] - 1)).clamp_min(1e-8).sqrt()
-                zs.append(s["mean"] + std * torch.randn(per_class, len(std)))
-                ys.append(torch.full((per_class,), c, dtype=torch.long))
-        if not zs:
-            return None, None
-        return torch.cat(zs).to(device), torch.cat(ys).to(device)
-
-    def domains(self):
-        return list(self.state)
-
-    def state_dict(self):
-        return {"state": self.state}
-
-    def load_state_dict(self, sd):
-        self.state = sd["state"]
+        per = {}
+        for e in self.items:
+            s = per.setdefault(e["stage"], {"size": 0, "min_priority": float("inf")})
+            s["size"] += 1
+            s["min_priority"] = min(s["min_priority"], e["priority"])
+        return {"capacity": self.cap, "size": len(self.items), "offered": self.offered,
+                "inserted": self.inserted, "per_stage": per}
 
 
 class StochasticRestore:

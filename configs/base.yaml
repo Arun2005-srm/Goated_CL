@@ -1,9 +1,13 @@
 # Defaults for every experiment. Dataset/protocol configs `extends:` this file.
 seed: 42
 device: auto            # auto | cuda | cpu
-gpu:                    # shared server: every run uses exactly ONE GPU
+gpu:                    # DGX A100: every run uses exactly ONE A100 (40 GB budget, see "A100 budget" below)
   id: auto              # auto = least-used GPU (nvidia-smi) | an index, e.g. 2
-  min_free_gb: 16       # auto only: do not start if the freest GPU has less free memory
+  min_free_gb: 36       # auto only: teacher training peaks ~26 GB, distillation ~30 GB (see below)
+performance:            # A100 settings
+  amp_dtype: bf16       # bf16 autocast: fp32 range, no loss scaling (ViT-safe) | fp16
+  tf32: true            # TF32 tensor cores for fp32 matmuls/convs
+  cudnn_benchmark: true # fixed crop sizes -> autotuned conv kernels
 output_dir: runs/experiment
 
 # Unified label space shared by all domains (Cityscapes-19 by default).
@@ -16,6 +20,7 @@ ignore_index: 255
 
 domains: {}              # name -> {include: datasets/<x>.yaml, root: ...} (see configs/datasets)
 domain_order: []         # default protocol: one stage per domain, teacher_t = domain_t
+                         # (the TRAINING order is protocol.task_order, below)
 
 data:
   eval_split: test       # which split of every domain is used for the R[stage, domain] matrix
@@ -25,7 +30,9 @@ data:
     size: [512, 1024]
     dir: cache
 
-loader: {batch_size: 4, num_workers: 4, pin_memory: true}
+# DGX A100: 128 CPU cores / 8 GPUs = 16 per GPU. 12 workers decode 2K JPEG/PNG fast enough for
+# batch 16 at ~2 it/s; enable data.cache for Cityscapes/IDD 2K PNGs.
+loader: {batch_size: 8, num_workers: 12, pin_memory: true, prefetch_factor: 4}
 
 transforms:
   train:                 # teacher supervised training
@@ -43,14 +50,29 @@ transforms:
     - {name: resize, size: [384, 768]}
     - {name: normalize}
 
+# ---------------------------------------------------------------------------------------
+# A100 budget (one 40 GB A100; measured activation memory per image, bf16, 384x768):
+#   teacher ViT-B/16 + BN pyramid decoder   ~86 M + ~9 M params, see METHOD.md "A100 sizing"
+#   student DeepLabV3-R50 (OS 8)            ~39.6 M params
+# On 80 GB A100s double teachers.batch_size and loader.batch_size (keep lr: AdamW, poly).
 eda:
   enabled: true
   max_images: 300        # per split; null = full scan
   example_images: 4
 
 models:
-  teacher: {encoder: resnet50, pretrained: true, output_stride: 16, width: 256}
-  student: {encoder: mobilenet_v3_large, pretrained: true, width: 128}
+  teacher:                 # ViT-B/16 (torchvision) + BN multi-level decoder (goated/models/vit.py)
+    arch: vit_b_16
+    pretrained: true
+    weights: IMAGENET1K_SWAG_E2E_V1   # | IMAGENET1K_V1 | IMAGENET1K_SWAG_LINEAR_V1
+    out_indices: [3, 5, 7, 11]        # tapped blocks -> stride 4/8/16/32 pyramid
+    width: 256
+  student:                 # DeepLabV3-R50; arch: deeplabv3plus swaps in the DeepLabV3+ head
+    arch: deeplabv3        # deeplabv3 | deeplabv3plus
+    backbone: resnet50     # resnet50 | resnet101
+    output_stride: 8       # 8 | 16
+    pretrained: coco       # coco (torchvision DeepLabV3 COCO) | imagenet | none
+    width: 256
 
 teachers:
   dir: runs/teachers     # shared across ablation runs: teachers are trained once
@@ -58,14 +80,15 @@ teachers:
   retrain: false
   shared_domains: []     # CDTDD "internal data": domains every teacher was also trained on
   per_teacher: {}        # name -> {train_on: [domains], checkpoint: path}
-  epochs: 40
-  batch_size: 4
-  optimizer: sgd
-  lr: 0.01
-  momentum: 0.9
-  weight_decay: 0.0001
+  epochs: 60
+  batch_size: 16         # ViT-B/16 at 384x768 crops: ~26 GB peak on a 40 GB A100
+  optimizer: adamw       # ViT recipe (SETR/Segmenter/UPerNet-ViT): AdamW + layer-wise lr decay
+  lr: 0.00006            # backbone base lr
+  layer_decay: 0.9       # lr x 0.9^(depth from top) per ViT block
+  head_lr_mult: 10       # decoder at 10x
+  weight_decay: 0.01
   scheduler: poly
-  warmup_steps: 200
+  warmup_steps: 1500
   amp: true
   grad_clip: 5.0
   eval_every: 1
@@ -77,22 +100,27 @@ teachers:
 
 protocol:
   stages: []             # empty = auto from domain_order; else [{name, teacher, distill_on, external, epochs}]
+  task_order: null       # TRAINING ORDER of the stages: null/as_listed | reverse | random | [name, name, ...]
+                         #   e.g. [idd, cityscapes, bdd100k]; a subset trains only those tasks.
+                         #   CLI: python train.py --config ... --order idd,cityscapes,bdd100k
+  order_seed: null       # for task_order: random (null = seed)
   eval_on: null          # null = every domain
   strict_teacher_access: false   # true = no stored past-teacher outputs (forbids teacher_echo); see teacher_access_audit.json
 
 distill:
   epochs: 10
   optimizer: adamw
-  lr: 0.0003
-  weight_decay: 0.01
+  lr: 0.0001             # ResNet-50 backbone; ASPP/decoder at head_lr_mult x
+  head_lr_mult: 10
+  weight_decay: 0.0001
   scheduler: poly
-  warmup_steps: 100
+  warmup_steps: 300
   amp: true
   grad_clip: 5.0
   temperature: 2.0
   eval_every: 1          # validate every N epochs (always on the last epoch of a stage)
 
-eval: {batch_size: 4, amp: true, max_batches: null, max_batches_epoch: null}  # *_epoch caps per-epoch val cost
+eval: {batch_size: 16, amp: true, max_batches: null, max_batches_epoch: null}  # *_epoch caps per-epoch val cost
 
 metrics:
   boundary: true             # Boundary IoU (Cheng et al. 2021) per class, every validation
@@ -105,39 +133,35 @@ metrics:
 components:
   teacher_kd: true              # 1  KD from current teacher            (CDTDD)
   old_student_kd: true          # 2  KD from previous student           (CDTDD/SE2D)
-  exemplar_buffer: true         # 3  difficulty-ranked replay buffer    (DoSe)
+  exemplar_buffer: true         # 3  DoSe replay: online-VoG memory     (DoSe)
   teacher_echo: true            # 4  stored teacher soft labels         (new)
   bn_layer_distill: true        # 5  BN stats student vs old student    (DoSe Eq.6)
   bn_domain_prototypes: true    # 6  BN stats vs domain prototype       (DoSe Eq.7)
   stats_aware_prototypes: true  # 7  Kalman/Welford prototype evolution (new)
   auto_domain_routing: true     # 8  data-free external-data routing    (new)
   entropy_gated_fusion: true    # 9  per-pixel confidence fusion        (new)
-  class_prototype_replay: true  # 10 Gaussian class-feature replay
-  stochastic_restore: false     # 11 Bernoulli weight restore           (DoSe/CoTTA)
-  aug_pseudo_label: false       # 12 flip-averaged pseudo-label CE      (DoSe)
-  supervised_ce: false          # 13 ground-truth CE (supervised DIL baseline)
+  stochastic_restore: false     # 10 Bernoulli weight restore           (DoSe/CoTTA)
+  aug_pseudo_label: false       # 11 flip-averaged pseudo-label CE      (DoSe)
+  supervised_ce: false          # 12 ground-truth CE (supervised DIL baseline)
 
 hparams:
   weights: {teacher_kd: 1.0, old_student_kd: 1.0, echo: 1.0, replay: 1.0, bn_layer: 0.1, bn_domain: 0.1,
-            class_proto: 0.1, aug_pseudo: 1.0, ce: 1.0}
+            aug_pseudo: 1.0, ce: 1.0}
   old_student_on: external      # when auto_domain_routing is off: external (SE2D) | all (self-distillation)
   fusion: {tau: 0.5}            # lower = trust confident sources more sharply
   routing: {calib_batches: 20, z: 2.0, sharpness: 0.5}
-  buffer:
-    per_stage: 40               # exemplars kept per stage
-    priority: vog               # vog | entropy | random
-    update_every: 10            # steps between buffer offers (VoG costs 2 extra backward passes)
-    replay_every: 1
-    replay_batch: 2
+  buffer:                       # DoSe replay (values of the DoSe release: size 20, update 20//4, replay 20//2)
+    size: 20                    # ONE global memory shared by all domains; hardest samples kept
+    priority: vog               # vog = online VoG over the last k student checkpoints (paper) | entropy (released code)
+    vog_checkpoints: 3          # k (each score costs k input-gradient passes of the student)
+    update_every: 5             # steps between scoring/offering the incoming batch
+    replay_every: 10            # steps between replay steps; each replays the WHOLE memory
+    replay_chunk: 10            # images per forward/backward inside a replay step (grad accumulation)
     echo_topk: 5
     echo_stride: 8              # echo resolution = input / stride
   prototypes:
     layers: 12                  # BN layers tracked (spread over depth) or "all"
     bank: {ema_momentum: 0.9, process_noise: 0.001, gate: 9.0, warmup: 8, shrinkage: 0.5, margin: 2.0}
-  class_proto:
-    samples_per_class: 32
-    confidence: 0.7             # teacher confidence for pseudo-labels feeding the class bank
-    bank: {max_pixels: 512, min_count: 50}
   restore: {p: 0.01}
   aug_pseudo: {threshold: 0.7}
 

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 
 def select_bn_layers(model, k):
-    bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d) and not getattr(m, "_skip_bn_stats", False)]
     if not bns:
         raise ValueError("BN-prototype components need a model with BatchNorm2d layers")
     if k in (None, "all") or k >= len(bns):

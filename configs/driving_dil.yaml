@@ -14,5 +14,8 @@ domains:
 
 domain_order: [cityscapes, bdd100k, idd]
 
+protocol:
+  task_order: null      # e.g. [idd, bdd100k, cityscapes] or reverse | random; or --order on the CLI
+
 teachers:
-  dir: runs/driving_dil/teachers
+  dir: runs/driving_dil/teachers_vitb16   # teachers are per domain, so every task order reuses them
