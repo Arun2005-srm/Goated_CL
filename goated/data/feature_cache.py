@@ -136,17 +136,23 @@ def build_feature_cache(cfg, name, rows, encoder, device):
     encoder.eval()
     t0, done = time.time(), 0
     amp = cfg["teachers"].get("amp", True) and device.type == "cuda"
-    for b in loader:
+    from ..engine.common import progress
+    bar = progress(loader, f"[feature cache] {name}", total=len(loader), leave=True, unit="batch")
+    for b in bar:
         x = b["image"].to(device, non_blocking=True)
         i0, i1 = done, done + x.shape[0]
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp):
+        from ..engine.common import amp_ctx
+        with amp_ctx(amp, device):
             toks[0, i0:i1] = encoder.embed_frozen(x).to(torch.float16 if dtype == "float16" else torch.float32).cpu().numpy()
             if flip:
                 toks[1, i0:i1] = encoder.embed_frozen(x.flip(-1)).to(
                     torch.float16 if dtype == "float16" else torch.float32).cpu().numpy()
         masks[i0:i1] = b["mask"].numpy().astype(np.uint8)
         done = i1
+        bar.set_postfix({"images": f"{done}/{N}", "views": V,
+                         "written": f"{done * V * T * D * np_dtype.itemsize / 2 ** 30:.2f} GB"}, refresh=False)
         del x
+    bar.close()
     encoder.train(was)
     toks.flush()
     masks.flush()

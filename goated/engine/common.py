@@ -23,14 +23,62 @@ def get_device(cfg):
     return torch.device("cuda" if torch.cuda.is_available() else "cpu") if d == "auto" else torch.device(d)
 
 
+# ---------------------------------------------------------------------------------- runtime
+# Process-wide speed settings (configs/base.yaml `runtime:`), applied once by configure_runtime.
+_RT = {"amp_dtype": torch.float16, "fused": False, "progress": True}
+
+
+def progress(iterable, desc, total=None, leave=False, unit="batch"):
+    """tqdm bar (runtime.progress). Interactive: live bar. Redirected to a log file: one refresh
+    every 30 s, so logs stay small. Postfix values are set by the caller (losses, lr, ...)."""
+    from tqdm import tqdm
+    import sys
+    tty = sys.stderr.isatty()
+    # In a log file a cleared bar leaves only its "0%" line, so keep the final line (with the
+    # epoch-mean loss terms) there; on a terminal the caller's choice applies.
+    return tqdm(iterable, desc=desc, total=total, leave=leave or not tty, unit=unit, dynamic_ncols=True,
+                disable=not _RT["progress"], mininterval=0.5 if tty else 30.0, smoothing=0.1)
+
+
+def postfix(bar, values, every=1, step=0):
+    """Set the running loss terms on a bar (formatted compactly, no GPU sync beyond the caller's)."""
+    if step % every == 0 and not bar.disable:
+        bar.set_postfix({k: (f"{v:.4f}" if isinstance(v, float) else v) for k, v in values.items()}, refresh=False)
+
+
+def configure_runtime(cfg):
+    """bf16/fp16 autocast, TF32 matmuls/convs, cuDNN autotuning, fused optimizers."""
+    rt = cfg.get("runtime") or {}
+    want = str(rt.get("amp_dtype", "float16")).lower()
+    dt = torch.bfloat16 if want in ("bf16", "bfloat16") else torch.float16
+    if dt == torch.bfloat16 and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        print("[runtime] bf16 not supported on this GPU, using fp16 autocast")
+        dt = torch.float16
+    _RT["amp_dtype"] = dt
+    _RT["fused"] = bool(rt.get("fused_optimizer", False)) and torch.cuda.is_available()
+    _RT["progress"] = bool(rt.get("progress", True))
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = bool(rt.get("tf32", False))
+    torch.backends.cudnn.benchmark = bool(rt.get("cudnn_benchmark", False))
+    print(f"[runtime] autocast {str(dt).replace('torch.', '')} | tf32 {bool(rt.get('tf32', False))} | "
+          f"cudnn.benchmark {torch.backends.cudnn.benchmark} | fused optimizer {_RT['fused']}")
+
+
+def make_scaler(enabled, device):
+    """Loss scaling is only needed for fp16; bf16 has fp32's exponent range."""
+    return torch.amp.GradScaler(enabled=enabled and device.type == "cuda" and _RT["amp_dtype"] == torch.float16)
+
+
 def build_optimizer(params, oc):
     name = oc.get("optimizer", "adamw")
+    params = list(params)
+    first = next(iter(params[0]["params"])) if params and isinstance(params[0], dict) else (params[0] if params else None)
+    kw = {"fused": True} if (_RT["fused"] and first is not None and first.is_cuda) else {}
     if name == "sgd":
         return torch.optim.SGD(params, lr=oc["lr"], momentum=oc.get("momentum", 0.9),
-                               weight_decay=oc.get("weight_decay", 0.0), nesterov=True)
+                               weight_decay=oc.get("weight_decay", 0.0), nesterov=True, **kw)
     if name == "adam":
-        return torch.optim.Adam(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.0))
-    return torch.optim.AdamW(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.01))
+        return torch.optim.Adam(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.0), **kw)
+    return torch.optim.AdamW(params, lr=oc["lr"], weight_decay=oc.get("weight_decay", 0.01), **kw)
 
 
 def build_scheduler(opt, oc, total_steps):
@@ -47,7 +95,7 @@ def build_scheduler(opt, oc, total_steps):
 
 
 def amp_ctx(enabled, device):
-    return torch.autocast(device_type=device.type, dtype=torch.float16, enabled=enabled and device.type == "cuda")
+    return torch.autocast(device_type=device.type, dtype=_RT["amp_dtype"], enabled=enabled and device.type == "cuda")
 
 
 def confusion(pred, target, C, ignore):
@@ -107,7 +155,7 @@ def boundary_stats(pred, gt, C, ignore, ratio):
 
 
 @torch.no_grad()
-def evaluate(model, loader, cfg, device, max_batches=None, boundary=True, return_counts=False):
+def evaluate(model, loader, cfg, device, max_batches=None, boundary=True, return_counts=False, desc="eval"):
     """Pixel accuracy, CE loss, per-class IoU/F1/Boundary-IoU and their macro means."""
     C, ign = len(cfg["classes"]), cfg["ignore_index"]
     ratio = cfg.get("metrics", {}).get("boundary_ratio", 0.02)
@@ -117,7 +165,9 @@ def evaluate(model, loader, cfg, device, max_batches=None, boundary=True, return
     bi = torch.zeros(C, dtype=torch.long, device=device)
     bu = torch.zeros(C, dtype=torch.long, device=device)
     loss_sum, n_pix = 0.0, 0
-    for i, b in enumerate(loader):
+    total = min(len(loader), max_batches) if max_batches else len(loader)
+    bar = progress(loader, desc, total=total)
+    for i, b in enumerate(bar):
         if max_batches and i >= max_batches:
             break
         x, y = b["image"].to(device, non_blocking=True), b["mask"].to(device, non_blocking=True)
@@ -128,12 +178,14 @@ def evaluate(model, loader, cfg, device, max_batches=None, boundary=True, return
         if k:
             loss_sum += float(F.cross_entropy(logits, y, ignore_index=ign, reduction="sum"))
             n_pix += k
+        postfix(bar, {"ce": loss_sum / max(n_pix, 1)}, step=i)
         pred = logits.argmax(1)
         cm += confusion(pred.flatten(), y.flatten(), C, ign)
         if boundary:
             a, u = boundary_stats(pred, y, C, ign, ratio)
             bi += a
             bu += u
+    bar.close()
     model.train(was)
     m = metrics_from_confusion(cm.cpu(), cfg["classes"], bi.cpu() if boundary else None, bu.cpu() if boundary else None)
     m["loss"] = loss_sum / max(n_pix, 1)

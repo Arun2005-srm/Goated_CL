@@ -22,7 +22,7 @@ from goated.config import load_config  # noqa: E402
 from goated.models.segmenter import Segmenter, count_params  # noqa: E402
 from goated.components.prototypes import BNStatRecorder, TeacherRouter, select_bn_layers  # noqa: E402
 from goated.components.memory import vog_scores  # noqa: E402
-from goated.engine.common import amp_ctx  # noqa: E402
+from goated.engine.common import amp_ctx, build_optimizer, configure_runtime, make_scaler  # noqa: E402
 
 
 def gflops(model, x):
@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--no-pretrained", action="store_true", help="skip weight downloads")
     a = ap.parse_args()
     cfg = load_config(a.config)
+    configure_runtime(cfg)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     C = len(cfg["classes"])
     size = a.size or next((t["size"] for t in cfg["transforms"]["distill"] if t["name"] in ("random_crop", "resize")),
@@ -122,8 +123,8 @@ def main():
     # ---- timing: teacher supervised step ---------------------------------------------------
     teacher_t = Segmenter({**ts, "pretrained": False}, C).to(dev).train()
     tc = cfg["teachers"]
-    opt = torch.optim.SGD(teacher_t.param_groups(tc["lr"], tc.get("backbone_lr_mult", 1.0)), lr=tc["lr"], momentum=0.9)
-    scaler = torch.amp.GradScaler(enabled=amp and dev.type == "cuda")
+    opt = build_optimizer(teacher_t.param_groups(tc["lr"], tc.get("backbone_lr_mult", 1.0)), tc)
+    scaler = make_scaler(amp, dev)
     xt = torch.randn(TB, 3, *size, device=dev)
     yt = torch.randint(0, C, (TB, *size), device=dev)
 
@@ -175,7 +176,7 @@ def main():
         p.requires_grad_(False)
     student.train()
     dc = cfg["distill"]
-    opt = torch.optim.AdamW(student.param_groups(dc["lr"], dc.get("backbone_lr_mult", 1.0)), lr=dc["lr"])
+    opt = build_optimizer(student.param_groups(dc["lr"], dc.get("backbone_lr_mult", 1.0)), dc)
     R = cfg["hparams"]["buffer"]["replay_batch"]
     xs = torch.randn(B, 3, *size, device=dev)
     xa = torch.randn(B + R, 3, *size, device=dev)

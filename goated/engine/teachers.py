@@ -10,7 +10,7 @@ from ..config import build_stages, teacher_domains
 from ..data.dataset import make_loader
 from ..data.feature_cache import build_feature_cache, make_cached_loader, release_cache
 from ..models.segmenter import Segmenter
-from .common import Meter, amp_ctx, build_optimizer, build_scheduler, evaluate, format_epoch, write_json
+from .common import Meter, amp_ctx, build_optimizer, make_scaler, postfix, progress, build_scheduler, evaluate, format_epoch, write_json
 
 
 def teacher_path(cfg, name):
@@ -83,7 +83,7 @@ def _train_one(cfg, name, splits, device):
     # models.teacher.freeze_backbone is true; teachers.backbone_lr_mult scales the encoder LR.
     opt = build_optimizer(model.param_groups(tc["lr"], tc.get("backbone_lr_mult", 1.0)), tc)
     sched = build_scheduler(opt, tc, tc["epochs"] * len(loader))
-    scaler = torch.amp.GradScaler(enabled=tc.get("amp", True) and device.type == "cuda")
+    scaler = make_scaler(tc.get("amp", True), device)
     ign = cfg["ignore_index"]
     cw = torch.tensor(tc["class_weights"], device=device) if tc.get("class_weights") else None
     best, best_state, log = -1.0, None, []
@@ -96,7 +96,10 @@ def _train_one(cfg, name, splits, device):
     for ep in range(tc["epochs"]):
         model.train()
         t0, meter = time.time(), Meter(ign)
-        for b in loader:
+        loss_name = f"{tc.get('loss', 'ce')}_loss" + ("(ls)" if tc.get("label_smoothing", 0.0) else "")
+        run_loss, run_correct, run_pix, n_steps = 0.0, 0, 0, 0
+        bar = progress(loader, f"[teacher {name}] ep {ep + 1}/{tc['epochs']}", total=len(loader))
+        for b in bar:
             y = b["mask"].to(device, non_blocking=True)
             if (y != ign).sum() == 0:
                 continue
@@ -119,13 +122,22 @@ def _train_one(cfg, name, splits, device):
             scaler.update()
             sched.step()
             meter.update(loss.detach(), logits.detach(), y)
+            if not bar.disable:
+                valid = y != ign
+                run_loss += float(loss)
+                run_correct += int((logits.detach().argmax(1)[valid] == y[valid]).sum())
+                run_pix += int(valid.sum())
+                n_steps += 1
+                postfix(bar, {loss_name: run_loss / n_steps, "acc": f"{100 * run_correct / max(run_pix, 1):.1f}",
+                              "lr": f"{opt.param_groups[0]['lr']:.1e}"})
+        bar.close()
         rec = {"epoch": ep + 1, "sec": round(time.time() - t0, 1), "lr": opt.param_groups[0]["lr"], **meter.result()}
         rec.pop("teacher_agreement")
         last = ep + 1 == tc["epochs"]
         m, extra = None, {}
         if val_loader and ((ep + 1) % tc.get("eval_every", 1) == 0 or last):
             m = evaluate(model, val_loader, cfg, device, cfg["eval"].get("max_batches_epoch"),
-                         boundary=cfg["metrics"].get("boundary", True))
+                         boundary=cfg["metrics"].get("boundary", True), desc=f"[teacher {name}] val")
             rec.update({"val_loss": m["loss"], "val_acc": m["pixel_acc"], "val_miou": m["miou"],
                         "val_mf1": m["mf1"], "val_biou": m.get("biou")})
             if m["miou"] > best:
@@ -163,7 +175,8 @@ def prepare_teachers(cfg, splits, device, eval_loaders):
             torch.save({"model": model.state_dict(), "model_spec": cfg["models"]["teacher"],
                         "train_on": doms, "log": log}, path)
         report[name] = {"train_on": doms, "checkpoint": str(path), "log": log,
-                        "test_miou": {d: evaluate(model, ld, cfg, device)["miou"] for d, ld in eval_loaders.items()}}
+                        "test_miou": {d: evaluate(model, ld, cfg, device, desc=f"[teacher {name}] test {d}")["miou"]
+                                      for d, ld in eval_loaders.items()}}
         print(f"[teacher {name}] test mIoU: " + ", ".join(f"{d}={v:.2f}" for d, v in report[name]["test_miou"].items()))
         del model
         if device.type == "cuda":

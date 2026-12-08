@@ -4,6 +4,7 @@ timm>=0.9.11        # DINOv2 teacher encoder
 numpy
 Pillow
 PyYAML
+tqdm
 matplotlib
 scikit-learn
 pytest

@@ -27,6 +27,13 @@ data:
 
 loader: {batch_size: 4, num_workers: 4, pin_memory: true}
 
+runtime:                 # speed settings (goated/engine/common.py configure_runtime)
+  amp_dtype: float16     # float16 (with loss scaling) | bfloat16 (no loss scaling; same A100 speed, was slower on RTX 3050)
+  tf32: true             # TF32 for any fp32 matmul/conv left outside autocast
+  cudnn_benchmark: true  # autotune conv kernels (fixed input sizes); slightly non-deterministic
+  fused_optimizer: true  # fused (single-kernel) SGD/AdamW updates
+  progress: true         # tqdm bars: cache build, every epoch (running loss terms), validation
+
 transforms:
   train:                 # teacher supervised training
     - {name: resize, size: [512, 1024]}
@@ -55,10 +62,17 @@ models:
   # freeze_backbone: true freezes all 12 blocks (only the decoder trains).
   teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, frozen_blocks: 9,
             low_layer: 8, high_layers: [11], width: 256, aspp_rates: [6, 12, 18]}
-  # Student: DeepLabV3-ResNet50 (output stride 8, ASPP rates 12/24/36, no low-level skip), as in
-  # torchvision. pretrained: true = ImageNet backbone | coco = torchvision DeepLabV3 COCO backbone.
-  student: {encoder: resnet50, decoder: deeplabv3, pretrained: true, output_stride: 8, width: 256,
-            aspp_rates: [12, 24, 36]}
+  # Student: DeepLab-ResNet50, tuned for speed without giving up accuracy:
+  #   output_stride 16 + DeepLabV3+ decoder (stride-4 skip from layer1): 3.4x cheaper backbone than
+  #     OS8, and the skip recovers the boundary/thin-object detail OS16 loses.
+  #   frozen_stages 1: stem + layer1 frozen with fixed BN statistics (generic edges/colours).
+  #   channels_last: false. NHWC was no faster with bf16 and 3x SLOWER with fp16 on an RTX 3050;
+  #     try it on the A100 with scripts/check_models.py before enabling.
+  # Plain torchvision-style DeepLabV3 (OS8, no skip) = {output_stride: 8, decoder: deeplabv3,
+  #   aspp_rates: [12, 24, 36], frozen_stages: 0}.
+  # pretrained: true = ImageNet backbone | coco = torchvision DeepLabV3 COCO backbone.
+  student: {encoder: resnet50, decoder: deeplabv3plus, pretrained: true, output_stride: 16, width: 256,
+            low_width: 48, aspp_rates: [6, 12, 18], frozen_stages: 1, channels_last: false}
 
 teachers:
   dir: runs/teachers     # shared across ablation runs: teachers are trained once

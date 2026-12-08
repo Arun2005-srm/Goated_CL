@@ -35,9 +35,13 @@ class TinyEncoder(nn.Module):
 
 class ResNetEncoder(nn.Module):
     """pretrained: true / "imagenet" (torchvision ImageNet weights), "coco" (backbone of
-    torchvision's DeepLabV3 trained on COCO with VOC labels; resnet50/101 only) or false."""
+    torchvision's DeepLabV3 trained on COCO with VOC labels; resnet50/101 only) or false.
 
-    def __init__(self, depth, pretrained, output_stride):
+    frozen_stages: 0 = nothing frozen, 1 = stem + layer1, 2 = + layer2, 3 = + layer3. Frozen
+    stages keep their BatchNorm in eval mode (running statistics fixed), so neither weights nor
+    BN statistics drift across domains, and no backward pass runs through them."""
+
+    def __init__(self, depth, pretrained, output_stride, frozen_stages=0):
         super().__init__()
         import torchvision.models as tvm
         fn = {18: tvm.resnet18, 34: tvm.resnet34, 50: tvm.resnet50, 101: tvm.resnet101}[depth]
@@ -55,10 +59,31 @@ class ResNetEncoder(nn.Module):
             m.load_state_dict(sd, strict=False)  # backbone has no fc; dilation does not change weights
         self.stem = nn.Sequential(m.conv1, m.bn1, m.relu, m.maxpool)
         self.layer1, self.layer2, self.layer3, self.layer4 = m.layer1, m.layer2, m.layer3, m.layer4
+        k = int(frozen_stages)
+        if not 0 <= k <= 3:
+            raise ValueError(f"frozen_stages must be 0-3, got {frozen_stages}")
+        self.stages = [self.stem, self.layer1, self.layer2, self.layer3, self.layer4]  # plain list: no re-registration
+        self.n_frozen = k + 1 if k else 0  # stem counts with layer1
+        for mod in self.stages[:self.n_frozen]:
+            for p in mod.parameters():
+                p.requires_grad_(False)
+
+    def train(self, mode=True):
+        super().train(mode)
+        for mod in self.stages[:self.n_frozen]:
+            mod.eval()
+        return self
 
     def forward(self, x):
-        low = self.layer1(self.stem(x))
-        return low, self.layer4(self.layer3(self.layer2(low)))
+        # No graph through frozen stages unless input gradients are needed (VoG scoring).
+        skip_graph = self.n_frozen and not x.requires_grad
+        low = None
+        for i, stage in enumerate(self.stages):
+            with torch.no_grad() if (skip_graph and i < self.n_frozen) else nullcontext():
+                x = stage(x)
+            if i == 1:
+                low = x
+        return low, x
 
 
 class MobileNetEncoder(nn.Module):
@@ -192,7 +217,8 @@ def build_encoder(spec):
     if name == "tiny":
         return TinyEncoder(spec.get("tiny_width", 16))
     if name.startswith("resnet"):
-        return ResNetEncoder(int(name[6:]), spec.get("pretrained", True), spec.get("output_stride", 16))
+        return ResNetEncoder(int(name[6:]), spec.get("pretrained", True), spec.get("output_stride", 16),
+                             spec.get("frozen_stages", 0))
     if name in ("mobilenet_v2", "mobilenet_v3_large", "mobilenet_v3_small"):
         return MobileNetEncoder(name, spec.get("pretrained", True))
     if name in DINOv2Encoder.NAMES:
@@ -217,7 +243,8 @@ class ASPP(nn.Module):
 class Segmenter(nn.Module):
     """decoder: deeplabv3plus (default; ASPP + stride-4 skip) or deeplabv3 (ASPP + 3x3 head,
     no skip, as torchvision's DeepLabV3). Both return stride-4 logits/features.
-    freeze_backbone: true keeps the encoder fixed (requires_grad False, eval mode)."""
+    freeze_backbone: true keeps the encoder fixed (requires_grad False, eval mode).
+    channels_last: true stores conv weights/activations NHWC (faster tensor-core convs; CNNs only)."""
 
     def __init__(self, spec, num_classes):
         super().__init__()
@@ -239,6 +266,9 @@ class Segmenter(nn.Module):
             self.head = conv_bn(w, w)
         self.classifier = nn.Conv2d(w, num_classes, 1)
         self.feature_dim = w
+        self.channels_last = bool(spec.get("channels_last", False))
+        if self.channels_last:
+            self.to(memory_format=torch.channels_last)
         self.backbone_frozen = bool(spec.get("freeze_backbone", False))
         if self.backbone_frozen:
             for p in self.encoder.parameters():
@@ -252,6 +282,8 @@ class Segmenter(nn.Module):
         return self
 
     def forward(self, x, return_features=False):
+        if self.channels_last:
+            x = x.contiguous(memory_format=torch.channels_last)
         low, high = self.encoder(x)
         return self._decode(low, high, x.shape[-2:], return_features)
 

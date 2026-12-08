@@ -14,7 +14,7 @@ from ..models.segmenter import Segmenter, count_params
 from ..components.losses import multi_source_kd, pseudo_label_ce, supervised_ce
 from ..components.prototypes import BNStatRecorder, DomainPrototypeBank, TeacherRouter, layer_distance
 from ..components.memory import ExemplarBuffer, ClassGaussianBank, StochasticRestore, vog_scores, entropy_scores
-from .common import (Meter, amp_ctx, build_optimizer, build_scheduler, combine_metrics, evaluate,
+from .common import (Meter, amp_ctx, build_optimizer, make_scaler, postfix, progress, build_scheduler, combine_metrics, evaluate,
                      format_epoch, write_json)
 from .access import TeacherAccessGuard
 from .reports import write_reports
@@ -92,12 +92,14 @@ class GoatedDistiller:
         if not rows:
             src = "distillation data (teacher domains unknown)"
         dists = []
-        for i, b in enumerate(cal_loader):
+        bar = progress(cal_loader, "[router] calibrating", total=min(h["calib_batches"], len(cal_loader)))
+        for i, b in enumerate(bar):
             if i >= h["calib_batches"]:
                 break
             with router.rec, amp_ctx(self.cfg["distill"]["amp"], self.device):
                 teacher(b["image"].to(self.device))
             dists.append(router.distances(router.rec.take()).cpu())
+        bar.close()
         router.calibrate(dists, src)
         print(f"[router] calibrated on {src}: d={router.mu:.4f}±{router.sd:.4f}")
         return router
@@ -123,7 +125,7 @@ class GoatedDistiller:
         opt = build_optimizer(self.student.param_groups(dc["lr"], dc.get("backbone_lr_mult", 1.0)), dc)
         steps = stage["epochs"] * len(loader)
         sched = build_scheduler(opt, dc, steps)
-        scaler = torch.amp.GradScaler(enabled=dc["amp"] and dev.type == "cuda")
+        scaler = make_scaler(dc["amp"], dev)
         old_on = self.old is not None
         external_ids = {self.didx[d] for d in stage["external"]}
         stage_dom_ids = {self.didx[d] for d in stage["distill_on"]}
@@ -143,7 +145,9 @@ class GoatedDistiller:
             t0, agg = time.time(), {}
             meter = Meter(self.ign)
             last_epoch = ep + 1 == stage["epochs"]
-            for b in loader:
+            bar = progress(loader, f"[{stage['name']}] ep {ep + 1}/{stage['epochs']}", total=len(loader))
+            n_ep = 0
+            for b in bar:
                 x = b["image"].to(dev, non_blocking=True)
                 y_gt = b["mask"].to(dev, non_blocking=True)  # measurement only (train acc)
                 y = y_gt if c["supervised_ce"] else None       # the only label tensor a loss may see
@@ -299,6 +303,10 @@ class GoatedDistiller:
                 agg["total"] = agg.get("total", 0.0) + float(loss)
                 meter.update(loss, s_cur.detach(), y_gt if (y_gt != self.ign).any() else None, t_p1)
                 step += 1
+                n_ep += 1
+                # running epoch mean of every loss term that is active in this run, plus the total
+                postfix(bar, {**{k: v / n_ep for k, v in agg.items()}, "lr": f"{opt.param_groups[0]['lr']:.1e}"})
+            bar.close()
             n = max(len(loader), 1)
             last = ep + 1 == stage["epochs"]
             do_eval = last or (ep + 1) % max(1, dc.get("eval_every", 1)) == 0
@@ -350,6 +358,7 @@ class GoatedDistiller:
         if not doms:
             return None, {"val": "no labelled val split"}
         per = {d: evaluate(self.student, self.val_loaders[d], cfg, self.device, cfg["eval"].get("max_batches_epoch"),
+                           desc=f"[{stage['name']}] val {d}",
                            boundary=cfg["metrics"].get("boundary", True), return_counts=True) for d in doms}
         cur = [d for d in stage["distill_on"] if d in per] or doms
         val = combine_metrics([per[d] for d in cur], cfg["classes"])
@@ -398,7 +407,8 @@ class GoatedDistiller:
             self.guard.release()  # raises if T_t is still reachable after its stage
             self.old = deepcopy(self.student)
             self._freeze(self.old)
-            row = {d: evaluate(self.student, ld, self.cfg, self.device) for d, ld in self.eval_loaders.items()}
+            row = {d: evaluate(self.student, ld, self.cfg, self.device, desc=f"[test after {stage['name']}] {d}")
+                   for d, ld in self.eval_loaders.items()}
             self.R.append({"stage": stage["name"], **{d: m["miou"] for d, m in row.items()}})
             write_json(self.out / f"eval_stage_{si + 1:02d}_{stage['name']}.json", row)
             print(f"[test after {stage['name']}] mIoU " + ", ".join(f"{d}={m['miou']:.2f}" for d, m in row.items())

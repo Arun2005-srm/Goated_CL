@@ -5,7 +5,7 @@ import yaml
 from .config import build_stages, dump
 from .data.discovery import discover_all, save_manifests
 from .data.dataset import make_loader, maybe_cache
-from .engine.common import get_device, seed_all
+from .engine.common import configure_runtime, get_device, seed_all
 
 
 def eval_loaders(cfg, splits, split=None):
@@ -25,6 +25,7 @@ def run(cfg, only=None, resume=None):
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
     seed_all(cfg["seed"])
+    configure_runtime(cfg)
     dump(cfg, out / "resolved_config.yaml")
     stages = build_stages(cfg)
     print("Stages:\n" + yaml.safe_dump(stages, sort_keys=False))

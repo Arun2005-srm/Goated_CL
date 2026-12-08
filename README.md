@@ -65,9 +65,14 @@ check a mapping on the first run.
 
 **Models.** Teacher: DINOv2 ViT-B/14 encoder + DeepLabV3+ decoder (needs `timm`;
 fine-tuned end-to-end with a 0.1× backbone LR, or set
-`models.teacher.freeze_backbone: true`). Student: DeepLabV3-ResNet50 (output
-stride 8). Both return stride-4 logits, so teacher and student match pixel to
-pixel. The DINOv2 weights are downloaded from the Hugging Face hub on first use.
+`models.teacher.freeze_backbone: true`). Student: DeepLab-ResNet50 at output
+stride 16 with the DeepLabV3+ decoder, and the stem and layer1 frozen (BatchNorm
+statistics frozen too). It costs 156 GFLOPs per image, against 368 for the plain
+OS8 DeepLabV3, and its training step was about 3× faster on an RTX 3050. The plain
+DeepLabV3 is still available through the config (see `configs/base.yaml`). Both
+models return stride-4 logits, so teacher and student match pixel to pixel.
+Speed flags are under `runtime:` (fp16/bf16 autocast, TF32, cuDNN autotuning,
+fused optimizer). The DINOv2 weights are downloaded from the Hugging Face hub on first use.
 
 **Teacher feature cache.** DINOv2 blocks 0–8 are frozen (`models.teacher.frozen_blocks: 9`).
 Their output tokens are computed once per teacher and written to a single file,
