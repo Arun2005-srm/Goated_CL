@@ -137,9 +137,34 @@ def main():
         scaler.update()
     try:
         st, mt = timed(t_step, a.steps, dev)
-        print(f"[time] teacher train step  batch {TB}: {st * 1000:.0f} ms ({TB / st:.1f} img/s), peak {mt:.1f} GB")
+        print(f"[time] teacher train step  batch {TB} (live, from images): {st * 1000:.0f} ms ({TB / st:.1f} img/s), "
+              f"peak {mt:.1f} GB")
     except torch.cuda.OutOfMemoryError:
         print(f"[time] teacher train step batch {TB}: OUT OF MEMORY on this GPU")
+
+    if getattr(teacher_t.encoder, "frozen_blocks", 0):
+        # Same step but from cached frozen-block tokens (what teachers.feature_cache does).
+        enc = teacher_t.encoder
+        grid = enc.token_grid(*size)
+        with torch.no_grad():
+            tok_cpu = enc.embed_frozen(xt).half().cpu().pin_memory() if dev.type == "cuda" else enc.embed_frozen(xt).half()
+
+        def c_step():
+            tok = tok_cpu.to(dev, non_blocking=True)  # one batch on the GPU at a time
+            with amp_ctx(amp, dev):
+                out = teacher_t.forward_cached(tok, grid, tuple(size))
+            loss = F.cross_entropy(F.interpolate(out.float(), size=size, mode="bilinear"), yt)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        try:
+            sc, mc = timed(c_step, a.steps, dev)
+            mb = tok_cpu[0].numel() * 2 / 2 ** 20
+            print(f"[time] teacher train step  batch {TB} (feature cache, {enc.frozen_blocks} blocks skipped): "
+                  f"{sc * 1000:.0f} ms ({TB / sc:.1f} img/s), peak {mc:.1f} GB, {mb:.2f} MB of tokens per image")
+        except torch.cuda.OutOfMemoryError:
+            print(f"[time] cached teacher step batch {TB}: OUT OF MEMORY on this GPU")
     del teacher_t, opt
     if dev.type == "cuda":
         torch.cuda.empty_cache()

@@ -69,6 +69,19 @@ fine-tuned end-to-end with a 0.1× backbone LR, or set
 stride 8). Both return stride-4 logits, so teacher and student match pixel to
 pixel. The DINOv2 weights are downloaded from the Hugging Face hub on first use.
 
+**Teacher feature cache.** DINOv2 blocks 0–8 are frozen (`models.teacher.frozen_blocks: 9`).
+Their output tokens are computed once per teacher and written to a single file,
+`<teachers.dir>/feature_cache/<teacher>_<key>.gcache`, holding tokens, masks and
+an exact mirrored view. Teacher training then runs only blocks 9–11 and the decoder.
+The file is memory-mapped: each worker reads only its batch's rows, and only that
+batch reaches the GPU. A file whose key no longer matches (different data, model
+or size) is deleted before rebuilding. With `keep: false`, each file is deleted as
+soon as its teacher is trained. At 384×768 a file takes about 4.5 MB per image, or
+about 28 GB for BDD100K or IDD. Cached tokens cannot take `random_scale`,
+`random_crop` or `color_jitter`, so with the cache on, teachers train on full
+eval-size images plus flips. Set `teachers.feature_cache.enabled: false` to get the
+live, fully augmented path back. Block 9 onwards still trains either way.
+
 **Hardware.** The defaults (DINOv2 ViT-B teacher, DeepLabV3-ResNet50 student,
 384×768, batch 4, AMP) need about 12–16 GB. They are meant for an A100. On a
 small GPU, use `configs/smoke.yaml`. For 2K images, set `data.cache.enabled: true`. It

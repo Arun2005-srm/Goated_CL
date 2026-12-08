@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from ..config import build_stages, teacher_domains
 from ..data.dataset import make_loader
+from ..data.feature_cache import build_feature_cache, make_cached_loader, release_cache
 from ..models.segmenter import Segmenter
 from .common import Meter, amp_ctx, build_optimizer, build_scheduler, evaluate, format_epoch, write_json
 
@@ -28,6 +29,16 @@ def load_teacher(cfg, name, device):
     for p in model.parameters():
         p.requires_grad_(False)
     return model
+
+
+def use_feature_cache(cfg):
+    fc = cfg["teachers"].get("feature_cache") or {}
+    if not fc.get("enabled", False):
+        return False
+    spec = cfg["models"]["teacher"]
+    if not str(spec["encoder"]).startswith("dinov2") or int(spec.get("frozen_blocks", 0)) <= 0:
+        raise ValueError("teachers.feature_cache needs a dinov2_* teacher with models.teacher.frozen_blocks > 0")
+    return True
 
 
 def seg_loss(logits, y, ign, weight=None, kind="ce", label_smoothing=0.0, ohem_thresh=0.7, ohem_min_kept=0.1):
@@ -55,7 +66,18 @@ def _train_one(cfg, name, splits, device):
     train_rows = [r for d in doms for r in splits[d]["train"]]
     val_rows = [r for d in doms for r in splits[d].get("val", [])]
     model = Segmenter(cfg["models"]["teacher"], len(cfg["classes"])).to(device)
-    loader = make_loader(cfg, train_rows, "train", shuffle=True, batch_size=tc.get("batch_size"), drop_last=True)
+    cached = use_feature_cache(cfg)
+    if cached:
+        # Frozen blocks run once, here; every epoch then reads their outputs from one file.
+        cache_path = build_feature_cache(cfg, name, train_rows, model.encoder, device)
+        cache_ds, loader = make_cached_loader(cfg, cache_path, tc.get("batch_size"))
+        grid, image_hw = tuple(cache_ds.h["grid"]), tuple(cache_ds.h["size"])
+        done_by_cache = {"resize", "normalize"} | ({"random_horizontal_flip"} if cache_ds.V == 2 else set())
+        skipped = [t["name"] for t in cfg["transforms"]["train"] if t["name"] not in done_by_cache]
+        print(f"[teacher {name}] training from feature cache: {cache_ds.N} images x {cache_ds.V} view(s) at "
+              f"{image_hw[0]}x{image_hw[1]}; train transforms not applied to cached features: {skipped}")
+    else:
+        loader = make_loader(cfg, train_rows, "train", shuffle=True, batch_size=tc.get("batch_size"), drop_last=True)
     val_loader = make_loader(cfg, val_rows, "eval", shuffle=False) if val_rows else None
     # Backbone policy (same as the original ResNet-50 teacher): fine-tuned end-to-end unless
     # models.teacher.freeze_backbone is true; teachers.backbone_lr_mult scales the encoder LR.
@@ -75,11 +97,17 @@ def _train_one(cfg, name, splits, device):
         model.train()
         t0, meter = time.time(), Meter(ign)
         for b in loader:
-            x, y = b["image"].to(device, non_blocking=True), b["mask"].to(device, non_blocking=True)
+            y = b["mask"].to(device, non_blocking=True)
             if (y != ign).sum() == 0:
                 continue
-            with amp_ctx(tc.get("amp", True), device):
-                logits = model(x)
+            if cached:
+                tok = b["tokens"].to(device, non_blocking=True)  # one batch on the GPU, freed after the step
+                with amp_ctx(tc.get("amp", True), device):
+                    logits = model.forward_cached(tok, grid, image_hw)
+            else:
+                x = b["image"].to(device, non_blocking=True)
+                with amp_ctx(tc.get("amp", True), device):
+                    logits = model(x)
             logits = F.interpolate(logits.float(), size=y.shape[-2:], mode="bilinear", align_corners=False)
             loss = seg_loss(logits, y, ign, cw, tc.get("loss", "ce"), tc.get("label_smoothing", 0.0),
                             tc.get("ohem_thresh", 0.7), tc.get("ohem_min_kept", 0.1))
@@ -109,6 +137,11 @@ def _train_one(cfg, name, splits, device):
         log.append(rec)
     if best_state is not None:
         model.load_state_dict(best_state)
+    if cached:
+        b = loader = cache_ds = None  # shut down workers / close the memmaps before deleting the file
+        import gc
+        gc.collect()
+        release_cache(cfg, cache_path)
     return model, log, doms
 
 

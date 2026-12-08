@@ -49,11 +49,12 @@ eda:
   example_images: 4
 
 models:
-  # Teacher: DINOv2 ViT-B/14 (86M) + DeepLabV3+ decoder. Fine-tuned end-to-end like the previous
-  # ResNet-50 teacher (freeze_backbone: false); the ViT gets 0.1x the LR (teachers.backbone_lr_mult).
-  # Set freeze_backbone: true for a frozen-feature DINOv2 teacher (only the decoder trains).
-  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, low_layer: 3, high_layers: [11],
-            width: 256, aspp_rates: [6, 12, 18]}
+  # Teacher: DINOv2 ViT-B/14 (86M) + DeepLabV3+ decoder. Blocks 0-8 (+ patch/pos embedding) are
+  # frozen; blocks 9-11 + norm train at 0.1x LR (teachers.backbone_lr_mult), the decoder at full LR.
+  # Taps must come from block >= frozen_blocks-1, so the skip feature is block 8's output.
+  # freeze_backbone: true freezes all 12 blocks (only the decoder trains).
+  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, frozen_blocks: 9,
+            low_layer: 8, high_layers: [11], width: 256, aspp_rates: [6, 12, 18]}
   # Student: DeepLabV3-ResNet50 (output stride 8, ASPP rates 12/24/36, no low-level skip), as in
   # torchvision. pretrained: true = ImageNet backbone | coco = torchvision DeepLabV3 COCO backbone.
   student: {encoder: resnet50, decoder: deeplabv3, pretrained: true, output_stride: 8, width: 256,
@@ -82,6 +83,16 @@ teachers:
   ohem_thresh: 0.7
   ohem_min_kept: 0.1     # fraction of valid pixels always kept by OHEM
   backbone_lr_mult: 0.1  # encoder LR = lr * this (ViT fine-tuning needs a smaller backbone LR)
+  feature_cache:         # precompute the frozen blocks' tokens once per teacher (goated/data/feature_cache.py)
+    enabled: true        # needs a dinov2_* teacher with frozen_blocks > 0
+    size: null           # cached image size; null = the eval resize (train/eval scale then match)
+    flip: true           # also cache the exact mirrored view (2x disk, keeps flip augmentation)
+    dtype: float16
+    keep: false          # delete each teacher's cache file once that teacher is trained
+    dir: null            # null = <teachers.dir>/feature_cache
+    build_batch_size: 16
+    # NOTE: random_scale / random_crop / color_jitter in transforms.train cannot be applied to
+    # cached tokens; with the cache on, teachers train on full eval-size images + flips.
 
 protocol:
   stages: []             # empty = auto from domain_order; else [{name, teacher, distill_on, external, epochs}]

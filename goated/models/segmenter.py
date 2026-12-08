@@ -8,6 +8,8 @@ Default pair (configs/base.yaml):
   teacher  dinov2_vitb14 encoder + DeepLabV3+ decoder (the decoder's BatchNorm layers are what
            the data-free router reads; the ViT itself has only LayerNorm)
   student  resnet50 (output stride 8) + DeepLabV3 decoder  ==  DeepLabV3-ResNet50"""
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -85,6 +87,14 @@ class DINOv2Encoder(nn.Module):
     low  = tokens of block `low_layer`, upsampled to stride 4 (ViTs have no stride-4 stage)
     high = tokens of `high_layers` (normed, concatenated), at stride 14 (~ output stride 16)
 
+    frozen_blocks = k > 0 freezes the patch embedding, position embedding, class token and
+    blocks 0..k-1. The forward is split at that boundary:
+        tokens = embed_frozen(x)                 # stem + blocks[:k], no autograd graph
+        low, high = forward_from(tokens, grid)   # blocks[k:] + final norm (trainable)
+    so the frozen part can be precomputed once (goated/data/feature_cache.py) and teacher
+    training runs only the trainable blocks. All taps must be >= k-1 (block k-1's output is
+    the cached tensor itself), which keeps the cached and the live path identical.
+
     The ViT has no BatchNorm: BN-statistic components only see the decoder's BN layers."""
 
     NAMES = {"dinov2_vits14": "vit_small_patch14_dinov2.lvd142m",
@@ -92,35 +102,89 @@ class DINOv2Encoder(nn.Module):
              "dinov2_vitl14": "vit_large_patch14_dinov2.lvd142m",
              "dinov2_vitg14": "vit_giant_patch14_dinov2.lvd142m"}
 
-    def __init__(self, name, pretrained, low_layer=3, high_layers=(11,), grad_checkpointing=False):
+    def __init__(self, name, pretrained, low_layer=3, high_layers=(11,), grad_checkpointing=False, frozen_blocks=0):
         super().__init__()
         try:
             import timm
         except ImportError as e:
             raise ImportError("DINOv2 encoders need timm>=0.9.11: pip install timm") from e
+        self.name = name
         self.vit = timm.create_model(self.NAMES[name], pretrained=bool(pretrained), num_classes=0,
                                      dynamic_img_size=True)
         if grad_checkpointing:
             self.vit.set_grad_checkpointing(True)
         self.patch = self.vit.patch_embed.patch_size[0]
+        self.embed_dim = self.vit.embed_dim
+        self.prefix = self.vit.num_prefix_tokens
         self.low_layer, self.high_layers = int(low_layer), [int(i) for i in high_layers]
         n = len(self.vit.blocks)
-        if not all(0 <= i < n for i in [self.low_layer, *self.high_layers]):
-            raise ValueError(f"{name} has {n} blocks; got low_layer={low_layer}, high_layers={high_layers}")
+        self.frozen_blocks = k = int(frozen_blocks)
+        if not 0 <= k < n:
+            raise ValueError(f"frozen_blocks must be in [0, {n - 1}] for {name}, got {k}")
+        if not all(max(0, k - 1) <= i < n for i in [self.low_layer, *self.high_layers]):
+            raise ValueError(f"{name} with frozen_blocks={k}: low_layer/high_layers must be in [{max(0, k - 1)}, {n - 1}],"
+                             f" got low_layer={low_layer}, high_layers={high_layers}")
+        if k > 0:
+            for m in self.frozen_modules():
+                for p in m.parameters(recurse=True) if isinstance(m, nn.Module) else [m]:
+                    p.requires_grad_(False)
+
+    def frozen_modules(self):
+        v = self.vit
+        mods = [v.patch_embed, v.norm_pre, *v.blocks[:self.frozen_blocks]]
+        params = [p for p in (getattr(v, "cls_token", None), getattr(v, "reg_token", None), v.pos_embed)
+                  if isinstance(p, nn.Parameter)]
+        return mods + params
+
+    def train(self, mode=True):
+        super().train(mode)
+        for m in self.frozen_modules():
+            if isinstance(m, nn.Module):
+                m.eval()
+        return self
+
+    def token_grid(self, H, W):
+        p = self.patch
+        return -(-H // p), -(-W // p)
+
+    def _resize(self, x):
+        gh, gw = self.token_grid(*x.shape[-2:])
+        size = (gh * self.patch, gw * self.patch)
+        return x if tuple(x.shape[-2:]) == size else F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+
+    def embed_frozen(self, x):
+        """Normalized images [B,3,H,W] -> tokens after blocks[:frozen_blocks] [B, prefix+gh*gw, D]."""
+        v = self.vit
+        # No graph through the frozen part, unless someone needs input gradients (VoG scoring).
+        with torch.no_grad() if (self.frozen_blocks and not x.requires_grad) else nullcontext():
+            t = v.norm_pre(v.patch_drop(v._pos_embed(v.patch_embed(self._resize(x)))))
+            for blk in v.blocks[:self.frozen_blocks]:
+                t = blk(t)
+        return t
+
+    def forward_from(self, tokens, grid, out_hw):
+        """tokens: output of block frozen_blocks-1 (or the embedding when 0) -> (low, high)."""
+        v, k = self.vit, self.frozen_blocks
+        gh, gw = grid
+        want = {self.low_layer, *self.high_layers}
+        taps = {}
+        if k - 1 in want:
+            taps[k - 1] = tokens
+        t = tokens
+        for i in range(k, max(want) + 1):
+            t = v.blocks[i](t)
+            if i in want:
+                taps[i] = t
+        to_map = lambda y: v.norm(y)[:, self.prefix:].reshape(y.shape[0], gh, gw, -1).permute(0, 3, 1, 2).contiguous()
+        H, W = out_hw
+        low = F.interpolate(to_map(taps[self.low_layer]), size=(-(-H // 4), -(-W // 4)), mode="bilinear",
+                            align_corners=False)
+        high = torch.cat([to_map(taps[i]) for i in self.high_layers], 1)
+        return low, high
 
     def forward(self, x):
         H, W = x.shape[-2:]
-        p = self.patch
-        Hr, Wr = -(-H // p) * p, -(-W // p) * p
-        if (Hr, Wr) != (H, W):
-            x = F.interpolate(x, size=(Hr, Wr), mode="bilinear", align_corners=False)
-        idx = sorted(set([self.low_layer, *self.high_layers]))
-        feats = self.vit.forward_intermediates(x, indices=idx, norm=True, output_fmt="NCHW",
-                                               intermediates_only=True)
-        by = dict(zip(idx, feats))
-        low = F.interpolate(by[self.low_layer], size=(-(-H // 4), -(-W // 4)), mode="bilinear", align_corners=False)
-        high = torch.cat([by[i] for i in self.high_layers], 1)
-        return low, high
+        return self.forward_from(self.embed_frozen(x), self.token_grid(H, W), (H, W))
 
 
 def build_encoder(spec):
@@ -133,7 +197,8 @@ def build_encoder(spec):
         return MobileNetEncoder(name, spec.get("pretrained", True))
     if name in DINOv2Encoder.NAMES:
         return DINOv2Encoder(name, spec.get("pretrained", True), spec.get("low_layer", 3),
-                             spec.get("high_layers", [11]), spec.get("grad_checkpointing", False))
+                             spec.get("high_layers", [11]), spec.get("grad_checkpointing", False),
+                             spec.get("frozen_blocks", 0))
     raise ValueError(f"Unknown encoder {name}")
 
 
@@ -188,11 +253,24 @@ class Segmenter(nn.Module):
 
     def forward(self, x, return_features=False):
         low, high = self.encoder(x)
+        return self._decode(low, high, x.shape[-2:], return_features)
+
+    def forward_cached(self, tokens, grid, image_hw, return_features=False):
+        """Teacher training from the frozen-block feature cache: `tokens` are the cached outputs
+        of the encoder's frozen blocks; runs only the trainable blocks + decoder. Same result as
+        forward() on the image the tokens were computed from."""
+        if not hasattr(self.encoder, "forward_from"):
+            raise TypeError("forward_cached needs a DINOv2 encoder with frozen_blocks > 0")
+        p = next(self.encoder.vit.blocks[-1].parameters())
+        low, high = self.encoder.forward_from(tokens.to(p.dtype), grid, image_hw)
+        return self._decode(low, high, image_hw, return_features)
+
+    def _decode(self, low, high, image_hw, return_features):
         if self.decoder_kind == "deeplabv3plus":
             h = F.interpolate(self.aspp(high), size=low.shape[-2:], mode="bilinear", align_corners=False)
             feats = self.fuse(torch.cat([h, self.low_proj(low)], 1))
         else:
-            size = (-(-x.shape[-2] // 4), -(-x.shape[-1] // 4))
+            size = (-(-image_hw[0] // 4), -(-image_hw[1] // 4))
             feats = F.interpolate(self.head(self.aspp(high)), size=size, mode="bilinear", align_corners=False)
         logits = self.classifier(feats)
         return (logits, feats) if return_features else logits

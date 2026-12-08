@@ -5,11 +5,12 @@
 extends: smoke.yaml
 output_dir: runs/smoke_real/goated_full
 models:
-  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, low_layer: 3, high_layers: [11],
-            width: 256, aspp_rates: [6, 12, 18]}
+  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, frozen_blocks: 9,
+            low_layer: 8, high_layers: [11], width: 256, aspp_rates: [6, 12, 18]}
   student: {encoder: resnet50, decoder: deeplabv3, pretrained: true, output_stride: 8, width: 256,
             aspp_rates: [12, 24, 36]}
-teachers: {dir: runs/smoke_real/teachers, epochs: 3, lr: 0.01, backbone_lr_mult: 0.1, eval_every: 3}
+teachers: {dir: runs/smoke_real/teachers, epochs: 3, lr: 0.01, backbone_lr_mult: 0.1, eval_every: 3,
+           feature_cache: {keep: true}}
 distill: {epochs: 3, lr: 0.0003}
 hparams:
   prototypes: {layers: 12}
