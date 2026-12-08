@@ -146,8 +146,14 @@ collapsed the final stage.
 * Class Gaussian prototypes live in the student's feature space, which drifts.
   The BN anchoring reduces that drift but does not remove it, so the default
   weight is small.
-* The router assumes the teacher has BatchNorm layers. All bundled encoders
-  have them. ViT/LayerNorm teachers would need a different prototype source.
+* The router reads the teacher's BatchNorm running statistics. The default
+  DINOv2 ViT-B teacher has only LayerNorm in its encoder, so the router uses the
+  BN layers of the teacher's DeepLabV3+ decoder (ASPP, skip projection, fuse;
+  8 layers). They are trained on the teacher's domain, so they still summarise
+  its training data. They sit on top of ViT features rather than raw image
+  statistics, though. Check `routing_mean_external_score` in
+  `diagnostics.json`. The student's BN components (5, 6, 7) are unaffected:
+  DeepLabV3-ResNet50 is a BN network.
 * **The router is weak for multi-domain teachers.** If a teacher was trained on
   two domains, its BN running stats describe a *mixture*. In the smoke test the
   calibration spread was wide, and the external domain scored 0.03 while an

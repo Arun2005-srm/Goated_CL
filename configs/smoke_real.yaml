@@ -1,0 +1,15 @@
+# Pipeline smoke run with the REAL model pair (DINOv2 ViT-B/14 teacher, DeepLabV3-ResNet50
+# student) on the synthetic toy data. Checks wiring end to end, not accuracy. ~5 min on a 4 GB GPU.
+#   python scripts/make_toy_dataset.py
+#   python train.py --config configs/smoke_real.yaml
+extends: smoke.yaml
+output_dir: runs/smoke_real/goated_full
+models:
+  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, low_layer: 3, high_layers: [11],
+            width: 256, aspp_rates: [6, 12, 18]}
+  student: {encoder: resnet50, decoder: deeplabv3, pretrained: true, output_stride: 8, width: 256,
+            aspp_rates: [12, 24, 36]}
+teachers: {dir: runs/smoke_real/teachers, epochs: 3, lr: 0.01, backbone_lr_mult: 0.1, eval_every: 3}
+distill: {epochs: 3, lr: 0.0003}
+hparams:
+  prototypes: {layers: 12}

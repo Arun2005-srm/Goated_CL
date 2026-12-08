@@ -1,5 +1,6 @@
 torch>=2.1
 torchvision>=0.16
+timm>=0.9.11        # DINOv2 teacher encoder
 numpy
 Pillow
 PyYAML

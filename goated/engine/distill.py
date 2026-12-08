@@ -120,7 +120,7 @@ class GoatedDistiller:
         rows = [r for d in stage["distill_on"] for r in self.splits[d]["train"]]
         loader = make_loader(cfg, rows, "distill", shuffle=True, drop_last=True)
         params = [p for p in self.student.parameters() if p.requires_grad]
-        opt = build_optimizer(params, dc)
+        opt = build_optimizer(self.student.param_groups(dc["lr"], dc.get("backbone_lr_mult", 1.0)), dc)
         steps = stage["epochs"] * len(loader)
         sched = build_scheduler(opt, dc, steps)
         scaler = torch.amp.GradScaler(enabled=dc["amp"] and dev.type == "cuda")

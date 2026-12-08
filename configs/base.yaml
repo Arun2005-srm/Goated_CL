@@ -49,8 +49,15 @@ eda:
   example_images: 4
 
 models:
-  teacher: {encoder: resnet50, pretrained: true, output_stride: 16, width: 256}
-  student: {encoder: mobilenet_v3_large, pretrained: true, width: 128}
+  # Teacher: DINOv2 ViT-B/14 (86M) + DeepLabV3+ decoder. Fine-tuned end-to-end like the previous
+  # ResNet-50 teacher (freeze_backbone: false); the ViT gets 0.1x the LR (teachers.backbone_lr_mult).
+  # Set freeze_backbone: true for a frozen-feature DINOv2 teacher (only the decoder trains).
+  teacher: {encoder: dinov2_vitb14, pretrained: true, freeze_backbone: false, low_layer: 3, high_layers: [11],
+            width: 256, aspp_rates: [6, 12, 18]}
+  # Student: DeepLabV3-ResNet50 (output stride 8, ASPP rates 12/24/36, no low-level skip), as in
+  # torchvision. pretrained: true = ImageNet backbone | coco = torchvision DeepLabV3 COCO backbone.
+  student: {encoder: resnet50, decoder: deeplabv3, pretrained: true, output_stride: 8, width: 256,
+            aspp_rates: [12, 24, 36]}
 
 teachers:
   dir: runs/teachers     # shared across ablation runs: teachers are trained once
@@ -74,6 +81,7 @@ teachers:
   label_smoothing: 0.0   # >0 gives softer, better-calibrated teacher outputs for KD
   ohem_thresh: 0.7
   ohem_min_kept: 0.1     # fraction of valid pixels always kept by OHEM
+  backbone_lr_mult: 0.1  # encoder LR = lr * this (ViT fine-tuning needs a smaller backbone LR)
 
 protocol:
   stages: []             # empty = auto from domain_order; else [{name, teacher, distill_on, external, epochs}]
@@ -90,6 +98,7 @@ distill:
   amp: true
   grad_clip: 5.0
   temperature: 2.0
+  backbone_lr_mult: 1.0  # student encoder LR = lr * this
   eval_every: 1          # validate every N epochs (always on the last epoch of a stage)
 
 eval: {batch_size: 4, amp: true, max_batches: null, max_batches_epoch: null}  # *_epoch caps per-epoch val cost

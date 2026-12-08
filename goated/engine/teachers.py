@@ -57,13 +57,20 @@ def _train_one(cfg, name, splits, device):
     model = Segmenter(cfg["models"]["teacher"], len(cfg["classes"])).to(device)
     loader = make_loader(cfg, train_rows, "train", shuffle=True, batch_size=tc.get("batch_size"), drop_last=True)
     val_loader = make_loader(cfg, val_rows, "eval", shuffle=False) if val_rows else None
-    opt = build_optimizer(model.parameters(), tc)
+    # Backbone policy (same as the original ResNet-50 teacher): fine-tuned end-to-end unless
+    # models.teacher.freeze_backbone is true; teachers.backbone_lr_mult scales the encoder LR.
+    opt = build_optimizer(model.param_groups(tc["lr"], tc.get("backbone_lr_mult", 1.0)), tc)
     sched = build_scheduler(opt, tc, tc["epochs"] * len(loader))
     scaler = torch.amp.GradScaler(enabled=tc.get("amp", True) and device.type == "cuda")
     ign = cfg["ignore_index"]
     cw = torch.tensor(tc["class_weights"], device=device) if tc.get("class_weights") else None
     best, best_state, log = -1.0, None, []
-    print(f"[teacher {name}] training on {doms}: {len(train_rows)} images, {tc['epochs']} epochs")
+    from ..models.segmenter import count_params
+    total, trainable = count_params(model)
+    print(f"[teacher {name}] training on {doms}: {len(train_rows)} images, {tc['epochs']} epochs | "
+          f"encoder={cfg['models']['teacher']['encoder']} params={total / 1e6:.1f}M trainable={trainable / 1e6:.1f}M "
+          f"(backbone {'frozen' if model.backbone_frozen else 'fine-tuned'}, "
+          f"lr x{tc.get('backbone_lr_mult', 1.0)})")
     for ep in range(tc["epochs"]):
         model.train()
         t0, meter = time.time(), Meter(ign)

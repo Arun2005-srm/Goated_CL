@@ -63,8 +63,15 @@ To add any other dataset, write a YAML file with `root`, `label_map` (or
 report lists any raw label value that the map sends to *ignore*, so you can
 check a mapping on the first run.
 
-**Hardware.** The defaults (ResNet-50 teacher, MobileNetV3 student, 384×768,
-batch 4, AMP) fit a 4 GB GPU. For 2K images, set `data.cache.enabled: true`. It
+**Models.** Teacher: DINOv2 ViT-B/14 encoder + DeepLabV3+ decoder (needs `timm`;
+fine-tuned end-to-end with a 0.1× backbone LR, or set
+`models.teacher.freeze_backbone: true`). Student: DeepLabV3-ResNet50 (output
+stride 8). Both return stride-4 logits, so teacher and student match pixel to
+pixel. The DINOv2 weights are downloaded from the Hugging Face hub on first use.
+
+**Hardware.** The defaults (DINOv2 ViT-B teacher, DeepLabV3-ResNet50 student,
+384×768, batch 4, AMP) need about 12–16 GB. They are meant for an A100. On a
+small GPU, use `configs/smoke.yaml`. For 2K images, set `data.cache.enabled: true`. It
 resizes everything once to `data.cache.size`, which makes loading much faster.
 
 ## Modular components (ablations)
