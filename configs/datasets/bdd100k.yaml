@@ -1,19 +1,24 @@
-# Berkeley DeepDrive (BDD100K) semantic segmentation (10k subset). Expected layout under root
-# (same as your existing `bekerly` folder):
-#   10k/{train,val}/*.jpg
-#   labels/{train,val}/<stem>_train_id.png     (integer train IDs 0..18, 255 = ignore)
-# Use labels/, not color_labels/. If your masks are named <stem>.png, change the templates.
+# Berkeley DeepDrive (BDD100K) semantic segmentation, 10k subset, from the official BDD_100K.zip.
+# Unzip it and set root to the `seg` folder inside:
+#   <unzip dir>/bdd100k_seg/bdd100k/seg/
+#     images/{train,val,test}/*.jpg
+#     labels/{train,val}/<stem>_train_id.png      (integer train IDs 0..18, 255 = ignore)
+#     color_labels/...                            (RGB visualisation only, not used)
+# The zip also holds bdd100k/images/100k and detection JSONs: they have no segmentation masks
+# and are not used. Use labels/, not color_labels/.
 # BDD test labels are not public: official VAL is our TEST; 10% of train is held out as VAL.
-root: ""                     # e.g. D:/city_datasets/cl_datasets/bekerly
+# (The previous `bekerly` copy used 10k/{train,val}/*.jpg + labels/{train,val}; for that layout
+#  set images: 10k/train/*.jpg and image_base: 10k/train, likewise for val.)
+root: ""                     # e.g. /home/srmist13/datasets/BDD_100K/bdd100k_seg/bdd100k/seg
 group_by: image              # BDD frames are independent -> per-image hold-out
 label_map: {}                # already Cityscapes-19 train IDs
 splits:
   train:
-    images: 10k/train/*.jpg
-    image_base: 10k/train
+    images: images/train/*.jpg
+    image_base: images/train
     masks: labels/train/{stem}_train_id.png
   test:
-    images: 10k/val/*.jpg
-    image_base: 10k/val
+    images: images/val/*.jpg
+    image_base: images/val
     masks: labels/val/{stem}_train_id.png
 holdout: {source: train, target: val, ratio: 0.1, by_group: false}

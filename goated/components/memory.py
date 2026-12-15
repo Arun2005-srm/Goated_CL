@@ -1,4 +1,4 @@
-"""Exemplar buffer with teacher echoes (components 3, 4), Gaussian class prototypes (10)
+"""Exemplar buffer with teacher echoes (components 3, 4), plain exemplar replay (10)
 and stochastic restore (11)."""
 import random
 import torch
@@ -104,55 +104,67 @@ class ExemplarBuffer:
                 for k, b in self.buckets.items()}
 
 
-class ClassGaussianBank:
-    """Welford mean/variance of decoder features per (domain, class). Replay draws
-    z ~ N(mu, diag var) and trains the classifier head to keep old-domain decision regions."""
+class ReplayMemory:
+    """Plain experience replay (component 10): a reservoir sample of real past images.
 
-    def __init__(self, num_classes, max_pixels=512, min_count=50):
-        self.C, self.max_pixels, self.min_count = num_classes, max_pixels, min_count
-        self.state = {}
+    Every stage keeps a uniform random sample of the images it saw (reservoir sampling, so
+    each image of the stage is equally likely to be kept, whatever the stage length). Each
+    entry stores the image and a hard per-pixel target: the ground truth under supervised_ce,
+    else the stage teacher's confident argmax (pixels below `confidence` -> ignore). Replay
+    draws images from past stages and trains the whole student on them with plain CE."""
+
+    def __init__(self, per_stage, seed=0):
+        self.cap = per_stage
+        self.buckets, self.seen = {}, {}
+        self.rng = random.Random(seed)
+
+    def __len__(self):
+        return sum(len(b) for b in self.buckets.values())
 
     @torch.no_grad()
-    def update(self, domain, feats, labels, ignore):
-        f = feats.detach().float().permute(0, 2, 3, 1).reshape(-1, feats.shape[1])
-        y = F.interpolate(labels[:, None].float(), size=feats.shape[-2:], mode="nearest").long().flatten()
-        st = self.state.setdefault(domain, {})
-        for c in y.unique().tolist():
-            if c == ignore or c >= self.C:
-                continue
-            fc = f[y == c]
-            if len(fc) > self.max_pixels:
-                fc = fc[torch.randperm(len(fc), device=fc.device)[: self.max_pixels]]
-            fc = fc.cpu()
-            s = st.setdefault(c, {"n": 0, "mean": torch.zeros(f.shape[1]), "M2": torch.zeros(f.shape[1])})
-            nb, mb = len(fc), fc.mean(0)
-            d = mb - s["mean"]
-            tot = s["n"] + nb
-            s["mean"] += d * nb / tot
-            s["M2"] += ((fc - mb) ** 2).sum(0) + d ** 2 * s["n"] * nb / tot
-            s["n"] = tot
-
-    def sample(self, domains, per_class, device):
-        zs, ys = [], []
-        for d in domains:
-            for c, s in self.state.get(d, {}).items():
-                if s["n"] < self.min_count:
+    def offer(self, stage, images, domains, targets):
+        bucket = self.buckets.setdefault(stage, [])
+        for i in range(images.shape[0]):
+            n = self.seen.get(stage, 0)
+            self.seen[stage] = n + 1
+            if len(bucket) < self.cap:
+                slot = None
+            else:
+                j = self.rng.randrange(n + 1)
+                if j >= self.cap:
                     continue
-                std = (s["M2"] / (s["n"] - 1)).clamp_min(1e-8).sqrt()
-                zs.append(s["mean"] + std * torch.randn(per_class, len(std)))
-                ys.append(torch.full((per_class,), c, dtype=torch.long))
-        if not zs:
-            return None, None
-        return torch.cat(zs).to(device), torch.cat(ys).to(device)
+                slot = j
+            entry = {"image": images[i].detach().half().cpu(), "domain": int(domains[i]),
+                     "target": targets[i].detach().to(torch.uint8).cpu()}
+            if slot is None:
+                bucket.append(entry)
+            else:
+                bucket[slot] = entry
 
-    def domains(self):
-        return list(self.state)
+    def sample(self, n, size, device, exclude=()):
+        keys = [k for k, b in self.buckets.items() if b and k not in exclude]
+        if not keys:
+            return None
+        picks = [self.rng.choice(self.buckets[self.rng.choice(keys)]) for _ in range(n)]
+        size = tuple(size)
+        imgs = torch.stack([e["image"].float() if e["image"].shape[-2:] == size else
+                            F.interpolate(e["image"].float()[None], size=size, mode="bilinear", align_corners=False)[0]
+                            for e in picks]).to(device)
+        tgts = torch.stack([e["target"].long() if e["target"].shape == size else
+                            F.interpolate(e["target"][None, None].float(), size=size, mode="nearest")[0, 0].long()
+                            for e in picks]).to(device)
+        return {"image": imgs, "target": tgts, "domain": torch.tensor([e["domain"] for e in picks], device=device)}
 
     def state_dict(self):
-        return {"state": self.state}
+        return {"buckets": self.buckets, "seen": self.seen, "rng": self.rng.getstate()}
 
     def load_state_dict(self, sd):
-        self.state = sd["state"]
+        self.buckets, self.seen = sd["buckets"], sd["seen"]
+        if "rng" in sd:
+            self.rng.setstate(sd["rng"])
+
+    def summary(self):
+        return {k: {"size": len(b), "seen": self.seen.get(k, 0)} for k, b in self.buckets.items()}
 
 
 class StochasticRestore:

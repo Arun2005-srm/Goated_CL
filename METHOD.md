@@ -22,8 +22,10 @@ like**. So while teacher `T_t` is available, GOATED records:
 2. **Statistics-aware BN domain prototypes.** A Kalman-filtered Gaussian belief
    over the per-image BN statistics of domain `t`, with mean, uncertainty and
    observation noise.
-3. **Gaussian class prototypes.** Mean and variance of decoder features per
-   (domain, class).
+3. **A plain replay memory.** A reservoir sample of real images from domain `t`,
+   each with a hard target (the teacher's confident argmax, or ground truth in
+   supervised runs). This replaced Gaussian class-prototype replay, which added
+   little in practice.
 
 At every later stage, **all past teachers keep teaching at once**, through
 their echoes. The current teacher and the old student join them. The three
@@ -46,7 +48,7 @@ data-origin labels are needed.
 | 7 | `stats_aware_prototypes` | Replaces the running average with a Kalman/Welford estimator and a Mahalanobis distance; off falls back to DoSe's EMA + MSE | **new** |
 | 8 | `auto_domain_routing` | Soft "is this image external to `T_t`?" score from the teacher's own BN running statistics. Replaces SE2D's data-origin labels | **new** |
 | 9 | `entropy_gated_fusion` | Per-pixel confidence-weighted fusion of {current teacher, old student, echoes} into one target; off sums the KD terms with fixed weights | **new** |
-| 10 | `class_prototype_replay` | Samples features from old (domain, class) Gaussians and trains the classifier head on them, with no images needed | prototype replay |
+| 10 | `exemplar_replay` | Standard experience replay: a reservoir sample of real images per stage (`hparams.replay.per_stage`) with stored hard targets (teacher argmax above `confidence`, or GT under `supervised_ce`). Each step mixes `replay_batch` past images in and trains the whole student on them with CE | ER (replaces Gaussian class-prototype replay) |
 | 11 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student | DoSe / CoTTA |
 | 12 | `aug_pseudo_label` | CE on flip-averaged teacher pseudo-labels (DoSe Eq. 8–9) | DoSe |
 | 13 | `supervised_ce` | Ground-truth CE (turns CD into supervised DIL; off by default) | baseline |
@@ -131,9 +133,10 @@ collapsed the final stage.
    statistics and the teacher's running statistics, calibrated on the teacher's
    own domain. This answers SE2D's "requires data-origin knowledge" limitation.
 4. **Representation anchoring at two levels.** BN-prototype losses keep
-   low-level feature statistics of old domains in place (DoSe's insight). Class
-   Gaussian replay keeps the classifier boundaries for old-domain feature
-   distributions. Both are cheap and need no stored teacher.
+   low-level feature statistics of old domains in place (DoSe's insight). Plain
+   exemplar replay trains the whole network, not just the classifier head, on
+   real old-domain images, which keeps old decision boundaries without relying on
+   a Gaussian model of a feature space that drifts.
 5. **Every addition is optional and isolated.** If a part does not help on your
    data, the ablation shows it directly.
 
@@ -143,9 +146,10 @@ collapsed the final stage.
   validated result. The numbers come from running the ablations.
 * Echoes hold soft labels for buffer images only. Coverage of old domains is
   bounded by the buffer size: 20 images per stage by default, configurable.
-* Class Gaussian prototypes live in the student's feature space, which drifts.
-  The BN anchoring reduces that drift but does not remove it, so the default
-  weight is small.
+* Replay targets in label-free runs are pseudo-labels of past teachers, so they
+  count as stored past-teacher outputs: strict teacher access rejects
+  `exemplar_replay` unless `supervised_ce` is on. The memory costs about 1.8 MB of
+  CPU RAM per image at 384x768 (`per_stage: 100` = ~180 MB per stage).
 * The router reads the teacher's BatchNorm running statistics. The default
   DINOv2 ViT-B teacher has only LayerNorm in its encoder, so the router uses the
   BN layers of the teacher's DeepLabV3+ decoder (ASPP, skip projection, fuse;

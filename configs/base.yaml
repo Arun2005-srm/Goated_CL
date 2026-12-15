@@ -146,14 +146,14 @@ components:
   stats_aware_prototypes: true  # 7  Kalman/Welford prototype evolution (new)
   auto_domain_routing: true     # 8  data-free external-data routing    (new)
   entropy_gated_fusion: true    # 9  per-pixel confidence fusion        (new)
-  class_prototype_replay: true  # 10 Gaussian class-feature replay
+  exemplar_replay: true         # 10 plain replay of stored past images  (ER)
   stochastic_restore: false     # 11 Bernoulli weight restore           (DoSe/CoTTA)
   aug_pseudo_label: false       # 12 flip-averaged pseudo-label CE      (DoSe)
   supervised_ce: false          # 13 ground-truth CE (supervised DIL baseline)
 
 hparams:
   weights: {teacher_kd: 1.0, old_student_kd: 1.0, echo: 1.0, replay: 1.0, bn_layer: 0.1, bn_domain: 0.1,
-            class_proto: 0.1, aug_pseudo: 1.0, ce: 1.0}
+            replay_ce: 1.0, aug_pseudo: 1.0, ce: 1.0}
   old_student_on: external      # when auto_domain_routing is off: external (SE2D) | all (self-distillation)
   fusion: {tau: 0.5}            # lower = trust confident sources more sharply
   routing: {calib_batches: 20, z: 2.0, sharpness: 0.5}
@@ -168,10 +168,11 @@ hparams:
   prototypes:
     layers: 12                  # BN layers tracked (spread over depth) or "all"
     bank: {ema_momentum: 0.9, process_noise: 0.001, gate: 9.0, warmup: 8, shrinkage: 0.5, margin: 2.0}
-  class_proto:
-    samples_per_class: 32
-    confidence: 0.7             # teacher confidence for pseudo-labels feeding the class bank
-    bank: {max_pixels: 512, min_count: 50}
+  replay:                       # component 10: standard experience replay (reservoir sample per stage)
+    per_stage: 100              # images kept per stage (fp16 on CPU: ~1.8 MB each at 384x768)
+    replay_every: 1             # steps between replay batches
+    replay_batch: 2             # stored images added to every replayed batch
+    confidence: 0.7             # label-free runs: teacher argmax below this confidence -> ignore
   restore: {p: 0.01}
   aug_pseudo: {threshold: 0.7}
 

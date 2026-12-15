@@ -6,14 +6,13 @@ from copy import deepcopy
 from pathlib import Path
 import time
 import torch
-import torch.nn.functional as F
 
 from ..config import build_stages, teacher_domains
 from ..data.dataset import make_loader
 from ..models.segmenter import Segmenter, count_params
 from ..components.losses import multi_source_kd, pseudo_label_ce, supervised_ce
 from ..components.prototypes import BNStatRecorder, DomainPrototypeBank, TeacherRouter, layer_distance
-from ..components.memory import ExemplarBuffer, ClassGaussianBank, StochasticRestore, vog_scores, entropy_scores
+from ..components.memory import ExemplarBuffer, ReplayMemory, StochasticRestore, vog_scores, entropy_scores
 from .common import (Meter, amp_ctx, build_optimizer, make_scaler, postfix, progress, build_scheduler, combine_metrics, evaluate,
                      format_epoch, write_json)
 from .access import TeacherAccessGuard
@@ -40,7 +39,7 @@ class GoatedDistiller:
                                         **h["prototypes"]["bank"]) if uses_bn else None
         self.buffer = ExemplarBuffer(h["buffer"]["per_stage"], h["buffer"]["echo_topk"], h["buffer"]["echo_stride"],
                                      store_labels=c["supervised_ce"]) if c["exemplar_buffer"] else None
-        self.cbank = ClassGaussianBank(self.C, **h["class_proto"]["bank"]) if c["class_prototype_replay"] else None
+        self.memory = ReplayMemory(h["replay"]["per_stage"], cfg["seed"]) if c["exemplar_replay"] else None
         self.R, self.history, self.start_stage = [], [], 0
         self.guard = TeacherAccessGuard(cfg, self.stages, self.out)
         total, trainable = count_params(self.student)
@@ -48,7 +47,7 @@ class GoatedDistiller:
             "components": c, "student_params": total, "student_trainable": trainable,
             "constructed": {"bn_prototype_bank": self.bank is not None and self.bank.mode,
                             "exemplar_buffer": self.buffer is not None,
-                            "class_gaussian_bank": self.cbank is not None}})
+                            "replay_memory": self.memory is not None}})
 
     # ------------------------------------------------------------------ checkpointing
     def save(self, si):
@@ -56,7 +55,7 @@ class GoatedDistiller:
                     "old": self.old.state_dict() if self.old is not None else None,
                     "bank": self.bank.state_dict() if self.bank else None,
                     "buffer": self.buffer.state_dict() if self.buffer else None,
-                    "cbank": self.cbank.state_dict() if self.cbank else None,
+                    "memory": self.memory.state_dict() if self.memory else None,
                     "R": self.R, "history": self.history, "components": self.comp}, self.out / "last.pt")
 
     def resume(self, path):
@@ -68,8 +67,8 @@ class GoatedDistiller:
             self.old = deepcopy(self.student)
             self.old.load_state_dict(ck["old"])
             self._freeze(self.old)
-        for obj, key in ((self.bank, "bank"), (self.buffer, "buffer"), (self.cbank, "cbank")):
-            if obj is not None and ck[key] is not None:
+        for obj, key in ((self.bank, "bank"), (self.buffer, "buffer"), (self.memory, "memory")):
+            if obj is not None and ck.get(key) is not None:
                 obj.load_state_dict(ck[key])
         self.R, self.history, self.start_stage = ck["R"], ck["history"], ck["stage"] + 1
         print(f"[resume] continuing at stage {self.start_stage + 1}/{len(self.stages)}")
@@ -110,7 +109,8 @@ class GoatedDistiller:
         dc = cfg["distill"]
         print(f"\n=== Stage {si + 1}/{len(self.stages)}: {stage['name']} | teacher={stage['teacher']} "
               f"| distill_on={stage['distill_on']} | external={stage['external']} ===")
-        need_teacher = c["teacher_kd"] or c["aug_pseudo_label"] or c["teacher_echo"] or c["class_prototype_replay"] \
+        need_teacher = c["teacher_kd"] or c["aug_pseudo_label"] or c["teacher_echo"] \
+            or (c["exemplar_replay"] and not c["supervised_ce"]) \
             or (c["exemplar_buffer"] and h["buffer"]["priority"] in ("vog", "entropy")) or c["auto_domain_routing"]
         # Only T_t, only now: the guard refuses any other teacher and verifies release afterwards.
         if need_teacher:
@@ -139,6 +139,7 @@ class GoatedDistiller:
         restore = StochasticRestore(self.student, h["restore"]["p"]) if c["stochastic_restore"] else None
         W = h["weights"]
         route_log = {}
+        hr = h["replay"]
         self.student.train()
         step = 0
         for ep in range(stage["epochs"]):
@@ -156,8 +157,14 @@ class GoatedDistiller:
                 rep = None
                 if self.buffer is not None and len(self.buffer) and step % h["buffer"]["replay_every"] == 0:
                     rep = self.buffer.sample(h["buffer"]["replay_batch"], x.shape[-2:], dev, exclude=(stage["name"],))
-                x_all = torch.cat([x, rep["image"]]) if rep is not None else x
-                dom_all = torch.cat([dom, rep["domain"]]) if rep is not None else dom
+                mem = None
+                if self.memory is not None and len(self.memory) and step % hr["replay_every"] == 0:
+                    mem = self.memory.sample(hr["replay_batch"], x.shape[-2:], dev, exclude=(stage["name"],))
+                extra_x = [t["image"] for t in (rep, mem) if t is not None]
+                extra_d = [t["domain"] for t in (rep, mem) if t is not None]
+                x_all = torch.cat([x, *extra_x]) if extra_x else x
+                dom_all = torch.cat([dom, *extra_d]) if extra_d else dom
+                R0 = B + (rep["image"].shape[0] if rep is not None else 0)  # memory images start here
                 losses = {}
                 with amp_ctx(dc["amp"], dev):
                     with torch.no_grad():
@@ -184,10 +191,10 @@ class GoatedDistiller:
                             o_p1 = torch.softmax(o_logits.float(), 1)
                     if s_rec is not None:
                         with s_rec:
-                            s_logits, s_feats = self.student(x_all, return_features=True)
+                            s_logits = self.student(x_all)
                         s_stats = s_rec.take()
                     else:
-                        s_logits, s_feats = self.student(x_all, return_features=True)
+                        s_logits = self.student(x_all)
                 s_cur = s_logits[:B]
 
                 # ---- current batch: teacher + old student (routed) -------------------------
@@ -214,13 +221,13 @@ class GoatedDistiller:
 
                 # ---- replay batch: teacher echoes of past stages + old student ------------
                 if rep is not None:
-                    s_rep = s_logits[B:]
+                    s_rep = s_logits[B:R0]
                     rsrc = []
                     if c["teacher_echo"] and "echo" in rep:
                         self.guard.note_echo(sorted(set(rep["stages"])))
                         rsrc.append((rep["echo"], W["echo"]))
                     if old_on and c["old_student_kd"]:
-                        rsrc.append((o_p1[B:], W["old_student_kd"]))
+                        rsrc.append((o_p1[B:R0], W["old_student_kd"]))
                     if rsrc:
                         losses["kd_replay"] = W["replay"] * multi_source_kd(s_rep, rsrc, self.T, c["entropy_gated_fusion"],
                                                                             h["fusion"]["tau"])
@@ -238,11 +245,11 @@ class GoatedDistiller:
                                 terms.append(self.bank.distance(name, [(mu[sel], lv[sel]) for mu, lv in s_stats]).sum())
                         if terms:
                             losses["bn_domain"] = W["bn_domain"] * torch.stack(terms).sum() / x_all.shape[0]
-                    if o_rec is not None and rep is not None:
-                        # Anchor feature statistics of *replayed old-domain* images to the old
-                        # student; current-domain images stay free to adapt (plasticity).
+                    if o_rec is not None and x_all.shape[0] > B:
+                        # Anchor feature statistics of *replayed old-domain* images (buffer and
+                        # replay memory) to the old student; current-domain images stay free to adapt.
                         terms = []
-                        for d in rep["domain"].unique().tolist():
+                        for d in dom_all[B:].unique().tolist():
                             sel = torch.zeros_like(dom_all, dtype=torch.bool)
                             sel[B:] = dom_all[B:] == d
                             name = self.domains[d]
@@ -256,22 +263,11 @@ class GoatedDistiller:
                         sel = dom == d
                         self.bank.update(self.domains[d], [(mu[sel], lv[sel]) for mu, lv in cur])
 
-                # ---- Gaussian class-prototype replay ---------------------------------------
-                if self.cbank is not None:
-                    old_doms = [d for d in self.cbank.domains() if d not in stage["distill_on"]]
-                    z, zy = self.cbank.sample(old_doms, h["class_proto"]["samples_per_class"], dev)
-                    if z is not None:
-                        losses["class_proto"] = W["class_proto"] * F.cross_entropy(
-                            self.student.classify_features(z).float(), zy)
-                    if last_epoch:
-                        if c["supervised_ce"]:
-                            lab = y
-                        else:
-                            conf, lab = t_p1.max(1)
-                            lab = lab.masked_fill(conf < h["class_proto"]["confidence"], self.ign)
-                        for d in dom.unique().tolist():
-                            sel = dom == d
-                            self.cbank.update(self.domains[d], s_feats[:B][sel], lab[sel], self.ign)
+                # ---- plain exemplar replay (real past images, hard targets) ----------------
+                if mem is not None:
+                    losses["replay_ce"] = W["replay_ce"] * supervised_ce(s_logits[R0:], mem["target"], self.ign)
+                    if not c["supervised_ce"]:
+                        self.guard.note_echo(sorted({self.domains[d] for d in mem["domain"].tolist()}))
 
                 loss = sum(losses.values()) if losses else torch.zeros((), device=dev)
                 opt.zero_grad(set_to_none=True)
@@ -298,6 +294,14 @@ class GoatedDistiller:
                     self.buffer.offer(stage["name"], x, dom.tolist(), pri,
                                       t_p1 if c["teacher_echo"] else None, y if c["supervised_ce"] else None)
 
+                if self.memory is not None:
+                    if c["supervised_ce"]:
+                        tgt = y
+                    else:
+                        conf, tgt = t_p1.max(1)
+                        tgt = tgt.masked_fill(conf < hr["confidence"], self.ign)
+                    self.memory.offer(stage["name"], x, dom.tolist(), tgt)
+
                 for k, v in losses.items():
                     agg[k] = agg.get(k, 0.0) + float(v)
                 agg["total"] = agg.get("total", 0.0) + float(loss)
@@ -318,6 +322,8 @@ class GoatedDistiller:
             extra = {"loss terms": " ".join(f"{k}={v / n:.4f}" for k, v in agg.items() if k != "total"), **extra}
             if route_log:
                 extra["router external score"] = ", ".join(f"{d}={sum(v) / len(v):.3f}" for d, v in route_log.items())
+            if self.memory is not None:
+                extra["replay memory"] = f"{len(self.memory)} images over {len(self.memory.buckets)} stage(s)"
             if self.buffer is not None:
                 extra["buffer"] = f"{len(self.buffer)} exemplars over {len(self.buffer.buckets)} stage(s)"
             extra["lr / time"] = f"{rec['lr']:.2e} / {rec['sec']}s"
@@ -332,7 +338,8 @@ class GoatedDistiller:
                 "routing_mean_external_score": {d: sum(v) / len(v) for d, v in route_log.items()} if route_log else None,
                 "router_calibrated_on": router.calibrated_on if router else None,
                 "prototype_bank": self.bank.summary() if self.bank else None,
-                "buffer": self.buffer.summary() if self.buffer else None}
+                "buffer": self.buffer.summary() if self.buffer else None,
+                "replay_memory": self.memory.summary() if self.memory else None}
         print(f"[stage {stage['name']}] diagnostics: {diag}")
         del teacher, router
         if dev.type == "cuda":

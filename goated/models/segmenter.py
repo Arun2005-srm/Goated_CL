@@ -2,7 +2,7 @@
 
 Output: logits at stride 4 (ceil(H/4) x ceil(W/4), identical for every encoder/decoder so a
 teacher and a student of different families can be distilled pixel-to-pixel) and the
-pre-classifier pixel features (used by class-prototype replay).
+pre-classifier pixel features (return_features=True).
 
 Default pair (configs/base.yaml):
   teacher  dinov2_vitb14 encoder + DeepLabV3+ decoder (the decoder's BatchNorm layers are what

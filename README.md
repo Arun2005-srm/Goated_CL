@@ -19,7 +19,10 @@ python -m pytest -q tests
 ```
 
 On real data, set the three dataset roots in [configs/driving_dil.yaml](configs/driving_dil.yaml)
-(or pass them with `--set`), then run:
+(or pass them with `--set`), then run the commands below. For the five-domain sequence
+Cityscapes → BDD100K → IDD → ACDC rain → ACDC night, use
+[configs/driving_dil_acdc.yaml](configs/driving_dil_acdc.yaml) and also set
+`domains.acdc_rain.root` and `domains.acdc_night.root` (the same ACDC folder for both).
 
 ```bash
 python train.py --config configs/driving_dil.yaml --only eda      # look at the data first
@@ -54,7 +57,8 @@ live in `teachers.dir` (one folder per config) and are reused, so they train onl
 | Config | Layout expected under `root` | Notes |
 |---|---|---|
 | [cityscapes.yaml](configs/datasets/cityscapes.yaml) | `leftImg8bit/`, `gtFine/*_labelIds.png` | labelIds → 19 trainIds. Official val = our test. 10% of train cities = val |
-| [bdd100k.yaml](configs/datasets/bdd100k.yaml) | `10k/{train,val}/*.jpg`, `labels/{train,val}/*_train_id.png` | Already 19 train IDs. Same layout as your `bekerly` folder |
+| [bdd100k.yaml](configs/datasets/bdd100k.yaml) | `images/{train,val}/*.jpg`, `labels/{train,val}/*_train_id.png` (the `bdd100k_seg/bdd100k/seg` folder of `BDD_100K.zip`) | Already 19 train IDs. 10k segmentation subset |
+| [acdc_rain.yaml](configs/datasets/acdc_rain.yaml), [acdc_night.yaml](configs/datasets/acdc_night.yaml) | `rgb_anon/<cond>/...*_rgb_anon.png` (from `rgb_anon_trainvaltest.zip`), `gt/<cond>/...*_gt_labelTrainIds.png` (from `gt_trainval.zip`) | Already 19 train IDs. Official val = our test. 10% of train frames = val |
 | [idd.yaml](configs/datasets/idd.yaml) | `leftImg8bit/`, `gtFine/*_gtFine_labellevel3Ids.png` | Run IDD's `createLabels.py --id-type level3Id` first. Level-3 → Cityscapes-19 mapping is documented in the file |
 
 To add any other dataset, write a YAML file with `root`, `label_map` (or
@@ -103,7 +107,7 @@ builds no buffers, runs no forward pass and adds no loss.
 | `teacher_kd` | CDTDD | `stats_aware_prototypes` | new |
 | `old_student_kd` | CDTDD / SE2D | `auto_domain_routing` | new |
 | `exemplar_buffer` | DoSe | `entropy_gated_fusion` | new |
-| `teacher_echo` | new | `class_prototype_replay` | prototype replay |
+| `teacher_echo` | new | `exemplar_replay` | ER (plain replay) |
 | `bn_layer_distill` | DoSe | `stochastic_restore` | DoSe / CoTTA |
 | `bn_domain_prototypes` | DoSe | `aug_pseudo_label` | DoSe |
 | `supervised_ce` | baseline | | |
@@ -135,7 +139,7 @@ Every epoch, both for the teachers and for each distillation stage, prints:
 ```
 [bdd100k] ep[3/10]: train loss 1.9510 acc 86.32 (teacher-agree 49.52)
     val   loss 0.8228 acc 87.71 | mIoU 40.98 | mF1 45.00 | bIoU 3.78
-    loss terms: kd_current=1.22 kd_replay=0.22 bn_domain=0.26 bn_layer=0.21 class_proto=0.04
+    loss terms: kd_current=1.22 kd_replay=0.22 bn_domain=0.26 bn_layer=0.21 replay_ce=0.31
     val mIoU per seen domain: cityscapes=43.83, bdd100k=40.98 | avg 42.40
     forgetting so far: avg 2.37 | cityscapes=2.37
     BWT so far: avg -1.43 | cityscapes=-1.43

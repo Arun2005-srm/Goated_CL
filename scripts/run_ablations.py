@@ -40,7 +40,7 @@ LOO = {
     "bn_prototypes": ["bn_layer_distill", "bn_domain_prototypes", "stats_aware_prototypes"],
     "auto_domain_routing": ["auto_domain_routing"],
     "entropy_gated_fusion": ["entropy_gated_fusion"],
-    "class_prototype_replay": ["class_prototype_replay"],
+    "exemplar_replay": ["exemplar_replay"],
 }
 for name, comps in LOO.items():
     PRESETS[f"no_{name}"] = {c: False for c in comps}

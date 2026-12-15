@@ -7,7 +7,7 @@ import yaml
 COMPONENTS = (
     "teacher_kd", "old_student_kd", "exemplar_buffer", "teacher_echo",
     "bn_layer_distill", "bn_domain_prototypes", "stats_aware_prototypes",
-    "auto_domain_routing", "entropy_gated_fusion", "class_prototype_replay",
+    "auto_domain_routing", "entropy_gated_fusion", "exemplar_replay",
     "stochastic_restore", "aug_pseudo_label", "supervised_ce",
 )
 
@@ -83,6 +83,9 @@ def validate(cfg):
     if cfg["ignore_index"] in range(c):
         raise ValueError("ignore_index must be outside class indices")
     comps = cfg["components"]
+    if "class_prototype_replay" in comps:
+        raise ValueError("components.class_prototype_replay (Gaussian class-prototype replay) was replaced by "
+                         "components.exemplar_replay (plain replay of stored past images): rename the switch")
     if set(comps) != set(COMPONENTS) or any(type(v) is not bool for v in comps.values()):
         raise ValueError(f"components must contain exactly these booleans: {list(COMPONENTS)}")
     if not (comps["teacher_kd"] or comps["supervised_ce"] or comps["aug_pseudo_label"]):
@@ -101,6 +104,11 @@ def validate(cfg):
         raise ValueError("teachers.loss must be ce or ohem")
     if cfg["protocol"].get("strict_teacher_access") and comps["teacher_echo"]:
         raise ValueError("protocol.strict_teacher_access forbids teacher_echo (stored outputs of past teachers)")
+    if cfg["protocol"].get("strict_teacher_access") and comps["exemplar_replay"] and not comps["supervised_ce"]:
+        raise ValueError("protocol.strict_teacher_access forbids exemplar_replay without supervised_ce "
+                         "(its targets are stored pseudo-labels of past teachers)")
+    if comps["exemplar_replay"] and cfg["hparams"]["replay"]["per_stage"] < 1:
+        raise ValueError("hparams.replay.per_stage must be >= 1 when exemplar_replay is on")
     if cfg["hparams"]["old_student_on"] not in ("external", "all"):
         raise ValueError("hparams.old_student_on must be 'external' or 'all'")
     if cfg["hparams"]["buffer"]["priority"] not in ("vog", "entropy", "random"):

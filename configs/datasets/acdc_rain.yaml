@@ -1,0 +1,24 @@
+# ACDC (Adverse Conditions Dataset with Correspondences), condition: rain.
+# Needs TWO official downloads unzipped into the same root:
+#   rgb_anon_trainvaltest.zip -> rgb_anon/rain/{train,val,test}/<seq>/<seq>_frame_<n>_rgb_anon.png
+#   gt_trainval.zip           -> gt/rain/{train,val}/<seq>/<seq>_frame_<n>_gt_labelTrainIds.png
+# gt_labelTrainIds.png is already Cityscapes-19 train IDs (255 = ignore), so no label map.
+# (gt_trainval_ref.zip holds labels for the daytime *reference* images, not rain; unused here.)
+# ACDC test labels are withheld: official VAL is our TEST; 10% of train frames are held out as VAL.
+# The hold-out is per frame, not per sequence: rain has only a handful of train sequences, so a
+# sequence-disjoint 10% would be one whole sequence (up to ~35% of the frames).
+root: ""                     # e.g. /home/srmist13/datasets/ACDC
+group_by: parent             # group = recording sequence
+label_map: {}
+splits:
+  train:
+    images: rgb_anon/rain/train/*/*_rgb_anon.png
+    image_base: rgb_anon/rain/train
+    strip_suffix: _rgb_anon
+    masks: gt/rain/train/{parent}/{stem}_gt_labelTrainIds.png
+  test:
+    images: rgb_anon/rain/val/*/*_rgb_anon.png
+    image_base: rgb_anon/rain/val
+    strip_suffix: _rgb_anon
+    masks: gt/rain/val/{parent}/{stem}_gt_labelTrainIds.png
+holdout: {source: train, target: val, ratio: 0.1, by_group: false}

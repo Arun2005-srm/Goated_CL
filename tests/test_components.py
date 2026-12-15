@@ -8,7 +8,7 @@ sys.path.insert(0, str(ROOT))
 
 from goated.config import COMPONENTS, load_config, validate, build_stages  # noqa: E402
 from goated.components.losses import fuse, kd_loss, soften  # noqa: E402
-from goated.components.memory import ExemplarBuffer  # noqa: E402
+from goated.components.memory import ExemplarBuffer, ReplayMemory  # noqa: E402
 from goated.components.prototypes import DomainPrototypeBank, layer_distance  # noqa: E402
 from goated.engine.common import confusion, metrics_from_confusion  # noqa: E402
 from goated.engine.distill import GoatedDistiller  # noqa: E402
@@ -21,7 +21,7 @@ def cfg(*sets):
 
 
 def test_all_configs_validate():
-    for name in ("smoke.yaml", "driving_dil.yaml", "driving_cd.yaml", "driving_dil_strong.yaml"):
+    for name in ("smoke.yaml", "driving_dil.yaml", "driving_cd.yaml", "driving_dil_strong.yaml", "driving_dil_acdc.yaml"):
         validate(load_config(ROOT / "configs" / name))
 
 
@@ -46,9 +46,9 @@ def test_disabled_components_build_nothing(tmp_path):
     off = [f"components.{k}=false" for k in COMPONENTS if k != "teacher_kd"]
     c = validate(cfg(*off, f"output_dir={tmp_path.as_posix()}"))
     d = GoatedDistiller(c, {}, torch.device("cpu"), {})
-    assert d.bank is None and d.buffer is None and d.cbank is None
+    assert d.bank is None and d.buffer is None and d.memory is None
     full = GoatedDistiller(validate(cfg(f"output_dir={tmp_path.as_posix()}")), {}, torch.device("cpu"), {})
-    assert full.bank is not None and full.buffer is not None and full.cbank is not None
+    assert full.bank is not None and full.buffer is not None and full.memory is not None
 
 
 def test_stats_aware_gain_is_lower_for_noisy_channels():
@@ -103,6 +103,35 @@ def test_buffer_keeps_highest_priority():
     buf = ExemplarBuffer(per_stage=2, topk=3, stride=1, store_labels=False)
     buf.offer("s", torch.randn(4, 3, 4, 4), [0] * 4, [0.1, 0.9, 0.5, 0.2])
     assert sorted(e["priority"] for e in buf.buckets["s"]) == [0.5, 0.9]
+
+
+def test_replay_memory_reservoir_is_bounded_and_uniform():
+    hits = torch.zeros(100)
+    for trial in range(200):
+        mem = ReplayMemory(per_stage=10, seed=trial)
+        for i in range(10):  # 100 images in batches of 10; image k is a constant tensor of value k
+            imgs = torch.arange(i * 10, i * 10 + 10).float().view(10, 1, 1, 1).expand(10, 3, 2, 2)
+            mem.offer("s", imgs, [0] * 10, torch.zeros(10, 2, 2, dtype=torch.long))
+        assert len(mem) == 10 and mem.seen["s"] == 100
+        for e in mem.buckets["s"]:
+            hits[int(e["image"][0, 0, 0])] += 1
+    assert hits[:50].sum() > 0.35 * hits.sum() and hits[50:].sum() > 0.35 * hits.sum()  # early and late kept
+
+
+def test_replay_memory_samples_only_past_stages():
+    mem = ReplayMemory(per_stage=4)
+    mem.offer("a", torch.zeros(2, 3, 4, 4), [0, 0], torch.full((2, 4, 4), 3, dtype=torch.long))
+    mem.offer("b", torch.ones(2, 3, 4, 4), [1, 1], torch.full((2, 4, 4), 255, dtype=torch.long))
+    out = mem.sample(6, (8, 8), "cpu", exclude=("b",))
+    assert out["image"].shape == (6, 3, 8, 8) and (out["domain"] == 0).all() and (out["target"] == 3).all()
+    assert mem.sample(2, (4, 4), "cpu", exclude=("a", "b")) is None
+
+
+def test_old_gaussian_switch_gives_clear_error():
+    c = cfg()
+    c["components"]["class_prototype_replay"] = c["components"].pop("exemplar_replay")
+    with pytest.raises(ValueError, match="exemplar_replay"):
+        validate(c)
 
 
 def test_fusion_prefers_confident_source():
@@ -170,7 +199,8 @@ def test_guard_detects_teacher_kept_alive(tmp_path):
 
 def test_guard_strict_rejects_echo(tmp_path):
     from goated.engine.access import TeacherAccessGuard, TeacherAccessError
-    c = _guard_cfg(tmp_path, "components.teacher_echo=false", "protocol.strict_teacher_access=true")
+    c = _guard_cfg(tmp_path, "components.teacher_echo=false", "components.exemplar_replay=false",
+                   "protocol.strict_teacher_access=true")
     g = TeacherAccessGuard(c, build_stages(c), tmp_path)
     g.begin_without_teacher(1, build_stages(c)[1])
     with pytest.raises(TeacherAccessError):

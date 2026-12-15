@@ -35,5 +35,5 @@ hparams:
   buffer: {per_stage: 8, update_every: 2, replay_batch: 2}
   prototypes: {layers: 6}
   routing: {calib_batches: 4}
-  class_proto: {bank: {max_pixels: 256, min_count: 20}}
+  replay: {per_stage: 8, replay_batch: 2}
 reporting: {num_predictions: 2}

@@ -1,0 +1,28 @@
+# Domain-incremental continual distillation over five driving domains:
+#   Cityscapes -> BDD100K -> IDD -> ACDC rain -> ACDC night
+# Same strong teacher/distillation recipe as driving_dil_strong.yaml. ACDC rain and night have
+# 400 labelled train frames each, so their teachers see far less data than the first three.
+#
+#   python train.py --config configs/driving_dil_acdc.yaml \
+#       --set domains.cityscapes.root=... --set domains.bdd100k.root=... --set domains.idd.root=... \
+#       --set domains.acdc_rain.root=... --set domains.acdc_night.root=...
+extends: driving_dil_strong.yaml
+output_dir: runs/driving_dil_acdc/goated_full
+
+domains:
+  acdc_rain:  {include: datasets/acdc_rain.yaml,  root: ""}   # <- ACDC root (rgb_anon/ + gt/)
+  acdc_night: {include: datasets/acdc_night.yaml, root: ""}
+
+domain_order: [cityscapes, bdd100k, idd, acdc_rain, acdc_night]
+
+teachers:
+  dir: runs/driving_dil_acdc/teachers   # cityscapes/bdd100k/idd teachers can be copied in from
+                                        # runs/driving_dil_strong/teachers to skip retraining them
+
+protocol:
+  stages:
+    - {name: cityscapes, teacher: cityscapes, distill_on: [cityscapes], epochs: 30}
+    - {name: bdd100k,    teacher: bdd100k,    distill_on: [bdd100k],    epochs: 15}
+    - {name: idd,        teacher: idd,        distill_on: [idd],        epochs: 15}
+    - {name: acdc_rain,  teacher: acdc_rain,  distill_on: [acdc_rain],  epochs: 15}
+    - {name: acdc_night, teacher: acdc_night, distill_on: [acdc_night], epochs: 15}
