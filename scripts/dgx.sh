@@ -61,7 +61,7 @@ case "${1:-}" in
     ;;
   status)
     nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader
-    pgrep -af "train.py" || echo "no train.py running"
+    pgrep -af "bin/python -u train.py" || echo "no train.py running"
     for f in logs/*.log; do [ -f "$f" ] && { echo "== $f"; tail -n 3 "$f"; }; done
     ;;
   *) sed -n '2,13p' "$0"; exit 1 ;;
