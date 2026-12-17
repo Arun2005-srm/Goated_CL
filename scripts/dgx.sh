@@ -6,10 +6,16 @@
 #   bash scripts/dgx.sh teachers     # train the stage teachers, split over GPU 0 and GPU 1
 #   bash scripts/dgx.sh distill      # GPU 0: full model | GPU 1: same without exemplar replay
 #                                    # (if teachers are still training it waits, then starts by itself)
+#   bash scripts/dgx.sh all          # FULL PROJECT: teachers (if missing) -> every baseline and
+#                                    # leave-one-out ablation, split over GPU 0 and GPU 1 -> one table
 #   bash scripts/dgx.sh acdc         # 5-domain run (needs the ACDC rgb_anon images), GPU 0
 #   bash scripts/dgx.sh status       # GPUs, running jobs, last log lines
 #
-# Jobs run with nohup, so they keep going after you log out. Logs: logs/<job>.log
+# Jobs run with nohup, so they keep going after you log out.
+# Everything is time-stamped with the launch time (YYYYmmdd-HHMMSS):
+#   logs/<stamp>_<job>.log            (logs/<job>.log always links to the newest one)
+#   runs/.../<stamp>_<name>/          single runs (train.py)
+#   runs/driving_dil_strong/ablations_<stamp>/<preset>/ and ablation_table.md   (all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,13 +29,30 @@ ACDC_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC" --set "domains.acdc_night.
 # Teachers are shared by every run below and by the later 5-domain ACDC run.
 TEACHERS=(--set "teachers.dir=runs/driving_dil_acdc/teachers")
 PY=.venv/bin/python
+STAMP=${STAMP:-$(date +%Y%m%d-%H%M%S)}
 mkdir -p logs
+
+# Baselines + leave-one-out presets of scripts/run_ablations.py, split over the two GPUs.
+SWEEP_GPU0=(kl_only se2d finetune_supervised no_teacher_echo no_old_student_kd no_bn_prototypes goated_full)
+SWEEP_GPU1=(self_distillation dose_style no_exemplar_buffer no_stats_aware_prototypes no_auto_domain_routing
+            no_entropy_gated_fusion no_exemplar_replay)
+
+bg() {  # bg <name> <cmd...>: run any command with nohup, time-stamped log + pid file
+  local name=$1; shift
+  nohup "$@" > "logs/${STAMP}_$name.log" 2>&1 &
+  echo $! > "logs/$name.pid"
+  ln -sfn "${STAMP}_$name.log" "logs/$name.log"
+  echo "started $name (pid $!) -> logs/${STAMP}_$name.log"
+}
+
+wait_then() {  # wait_then <job-glob> <dgx.sh mode>: start <mode> once every <job-glob> job has ended
+  bg "waiter_$2" bash -c "while (for f in logs/$1.pid; do kill -0 \"\$(cat \"\$f\")\" 2>/dev/null && exit 0; done; exit 1); do sleep 60; done; STAMP=$STAMP bash scripts/dgx.sh $2"
+}
 
 job() {  # job <name> <gpu> <args...>: start train.py in the background on one GPU
   local name=$1 gpu=$2; shift 2
-  nohup "$PY" -u train.py "$@" --set "gpu.id=$gpu" > "logs/$name.log" 2>&1 &
-  echo $! > "logs/$name.pid"
-  echo "started $name on GPU $gpu (pid $!) -> logs/$name.log"
+  echo "GPU $gpu:"
+  bg "$name" "$PY" -u train.py "$@" --set "gpu.id=$gpu"
 }
 
 running() {  # running <job-glob>: true if any job matching the glob is still alive
@@ -67,9 +90,8 @@ case "${1:-}" in
     if running 'distill_*'; then echo "distill jobs are already running (bash scripts/dgx.sh status)"; exit 1; fi
     if ! teachers_ready; then
       if running 'teachers_*'; then
-        nohup bash -c 'while (for f in logs/teachers_*.pid; do kill -0 "$(cat "$f")" 2>/dev/null && exit 0; done; exit 1); do sleep 60; done; bash scripts/dgx.sh distill' \
-          > logs/distill_waiter.log 2>&1 &
-        echo "teachers are still training: distill will start by itself when they finish (logs/distill_waiter.log)"
+        wait_then 'teachers_*' distill
+        echo "teachers are still training: distill will start by itself when they finish"
         exit 0
       fi
       echo "teacher checkpoints missing in runs/driving_dil_acdc/teachers and no teacher job running:"
@@ -81,14 +103,51 @@ case "${1:-}" in
     job distill_no_replay 1 --config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" \
       --set teachers.train=false --set components.exemplar_replay=false --name no_exemplar_replay
     ;;
+  all)
+    if running 'sweep_*' || running 'waiter_*'; then echo "the full project is already running (bash scripts/dgx.sh status)"; exit 1; fi
+    if ! teachers_ready; then
+      running 'teachers_*' || STAMP=$STAMP bash "$0" teachers
+      wait_then 'teachers_*' sweep
+      echo "teachers are training first; the ablation sweep starts by itself when they finish"
+      exit 0
+    fi
+    STAMP=$STAMP exec bash "$0" sweep
+    ;;
+  sweep)  # used by `all`
+    teachers_ready || { echo "teacher checkpoints missing: check logs/teachers_*.log"; exit 1; }
+    SW=runs/driving_dil_strong/ablations_$STAMP
+    mkdir -p "$SW"
+    common=(--config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
+    echo "full project -> $SW"
+    # Reuse finished `distill` runs (same config, data and teachers) instead of repeating ~7 h each.
+    for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
+      src=$(ls -d runs/driving_dil_strong/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
+      if [ -n "$src" ] && [ -f "$src/results.json" ] && [ ! -e "$SW/${pair##*:}" ]; then
+        cp -r "$src" "$SW/${pair##*:}"; echo "reusing finished run $src as ${pair##*:}"
+      fi
+    done
+    echo "GPU 0: ${SWEEP_GPU0[*]}"
+    bg sweep_gpu0 "$PY" -u scripts/run_ablations.py "${common[@]}" --set gpu.id=0 --only "${SWEEP_GPU0[@]}"
+    echo "GPU 1: ${SWEEP_GPU1[*]}"
+    bg sweep_gpu1 "$PY" -u scripts/run_ablations.py "${common[@]}" --set gpu.id=1 --only "${SWEEP_GPU1[@]}"
+    wait_then 'sweep_gpu*' table
+    ;;
+  table)  # used by `all`: combined table over both GPUs' runs (trains nothing that already finished)
+    SW=runs/driving_dil_strong/ablations_$STAMP
+    "$PY" scripts/run_ablations.py --config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" \
+      --set teachers.train=false --set gpu.id=0 --into "$SW" --only "${SWEEP_GPU0[@]}" "${SWEEP_GPU1[@]}"
+    echo "table: $SW/ablation_table.md"
+    ;;
   acdc)
     # Trains the two ACDC teachers (cityscapes/bdd100k/idd ones are reused), then distils all 5 stages.
     job acdc_full 0 --config configs/driving_dil_acdc.yaml "${ROOTS[@]}" "${ACDC_ROOTS[@]}" "${TEACHERS[@]}" --name full
     ;;
   status)
     nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader
-    pgrep -af "bin/python -u train.py" || echo "no train.py running"
-    for f in logs/*.log; do [ -f "$f" ] && { echo "== $f"; tail -n 3 "$f"; }; done
+    pgrep -af "bin/python -u (train|scripts/run_ablations).py" | cut -c1-160 || echo "no training running"
+    for f in logs/*.pid; do n=$(basename "$f" .pid); running "$n" && echo "RUNNING $n -> $(readlink "logs/$n.log")"; done
+    for f in logs/*.log; do [ -L "$f" ] && running "$(basename "$f" .log)" && { echo "== $f"; tr '\r' '\n' < "$f" | grep -v '^\s*$' | tail -n 3; }; done
+    true
     ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,20p' "$0"; exit 1 ;;
 esac
