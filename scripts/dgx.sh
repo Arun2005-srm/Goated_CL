@@ -61,7 +61,8 @@ FULL_FIGURES=(goated_full no_exemplar_replay)
 
 bg() {  # bg <name> <cmd...>: run any command with nohup, time-stamped log + pid file
   local name=$1; shift
-  nohup "$@" > "logs/${STAMP}_$name.log" 2>&1 &
+  # setsid: own session, no terminal, so closing VS Code / SSH can never signal the job
+  nohup setsid "$@" > "logs/${STAMP}_$name.log" 2>&1 < /dev/null &
   echo $! > "logs/$name.pid"
   ln -sfn "${STAMP}_$name.log" "logs/$name.log"
   echo "started $name (pid $!) -> logs/${STAMP}_$name.log"
