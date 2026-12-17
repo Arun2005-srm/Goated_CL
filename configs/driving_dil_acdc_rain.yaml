@@ -1,0 +1,22 @@
+# Four-domain sequence: Cityscapes -> BDD100K -> IDD -> ACDC rain (ACDC night left out).
+# Same strong recipe as driving_dil_strong.yaml, and the same shared teachers as
+# driving_dil_acdc.yaml, so only the ACDC rain teacher has to be trained.
+#
+#   python train.py --config configs/driving_dil_acdc_rain.yaml --set domains.acdc_rain.root=... (+ the other roots)
+extends: driving_dil_strong.yaml
+output_dir: runs/driving_dil_acdc_rain/goated_full
+
+domains:
+  acdc_rain: {include: datasets/acdc_rain.yaml, root: ""}   # <- ACDC root (rgb_anon/ + gt/)
+
+domain_order: [cityscapes, bdd100k, idd, acdc_rain]
+
+teachers:
+  dir: runs/driving_dil_acdc/teachers
+
+protocol:
+  stages:
+    - {name: cityscapes, teacher: cityscapes, distill_on: [cityscapes], epochs: 30}
+    - {name: bdd100k,    teacher: bdd100k,    distill_on: [bdd100k],    epochs: 15}
+    - {name: idd,        teacher: idd,        distill_on: [idd],        epochs: 15}
+    - {name: acdc_rain,  teacher: acdc_rain,  distill_on: [acdc_rain],  epochs: 15}

@@ -21,7 +21,8 @@ def cfg(*sets):
 
 
 def test_all_configs_validate():
-    for name in ("smoke.yaml", "driving_dil.yaml", "driving_cd.yaml", "driving_dil_strong.yaml", "driving_dil_acdc.yaml"):
+    for name in ("smoke.yaml", "driving_dil.yaml", "driving_cd.yaml", "driving_dil_strong.yaml", "driving_dil_acdc.yaml",
+                 "driving_dil_acdc_rain.yaml"):
         validate(load_config(ROOT / "configs" / name))
 
 

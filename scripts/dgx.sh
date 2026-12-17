@@ -6,8 +6,10 @@
 #   bash scripts/dgx.sh teachers     # train the stage teachers, split over GPU 0 and GPU 1
 #   bash scripts/dgx.sh distill      # GPU 0: full model | GPU 1: same without exemplar replay
 #                                    # (if teachers are still training it waits, then starts by itself)
-#   bash scripts/dgx.sh all          # FULL PROJECT: teachers (if missing) -> every baseline and
-#                                    # leave-one-out ablation, split over GPU 0 and GPU 1 -> one table
+#   bash scripts/dgx.sh all          # FULL PROJECT on Cityscapes -> BDD100K -> IDD -> ACDC rain:
+#                                    # missing teachers -> every baseline and leave-one-out ablation,
+#                                    # split over GPU 0 and GPU 1 -> one table
+#   SEQ=3 bash scripts/dgx.sh all    # same, on the 3-domain sequence without ACDC rain
 #   bash scripts/dgx.sh acdc         # 5-domain run (needs the ACDC rgb_anon images), GPU 0
 #   bash scripts/dgx.sh status       # GPUs, running jobs, last log lines
 #
@@ -15,7 +17,8 @@
 # Everything is time-stamped with the launch time (YYYYmmdd-HHMMSS):
 #   logs/<stamp>_<job>.log            (logs/<job>.log always links to the newest one)
 #   runs/.../<stamp>_<name>/          single runs (train.py)
-#   runs/driving_dil_strong/ablations_<stamp>/<preset>/ and ablation_table.md   (all)
+#   runs/driving_dil_acdc_rain/ablations_<stamp>/<preset>/ and ablation_table.md   (all)
+#   (SEQ=3: runs/driving_dil_strong/ablations_<stamp>/...)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +33,14 @@ ACDC_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC" --set "domains.acdc_night.
 TEACHERS=(--set "teachers.dir=runs/driving_dil_acdc/teachers")
 PY=.venv/bin/python
 STAMP=${STAMP:-$(date +%Y%m%d-%H%M%S)}
+SEQ=${SEQ:-acdc_rain}
+if [ "$SEQ" = 3 ]; then   # sequence used by `all` / `sweep` / `table`
+  SEQ_CFG=configs/driving_dil_strong.yaml; SEQ_OUT=runs/driving_dil_strong; SEQ_ROOTS=()
+  SEQ_TEACHERS=(cityscapes bdd100k idd)
+else
+  SEQ_CFG=configs/driving_dil_acdc_rain.yaml; SEQ_OUT=runs/driving_dil_acdc_rain
+  SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes bdd100k idd acdc_rain)
+fi
 mkdir -p logs
 
 # Baselines + leave-one-out presets of scripts/run_ablations.py, split over the two GPUs.
@@ -46,7 +57,7 @@ bg() {  # bg <name> <cmd...>: run any command with nohup, time-stamped log + pid
 }
 
 wait_then() {  # wait_then <job-glob> <dgx.sh mode>: start <mode> once every <job-glob> job has ended
-  bg "waiter_$2" bash -c "while (for f in logs/$1.pid; do kill -0 \"\$(cat \"\$f\")\" 2>/dev/null && exit 0; done; exit 1); do sleep 60; done; STAMP=$STAMP bash scripts/dgx.sh $2"
+  bg "waiter_$2" bash -c "while (for f in logs/$1.pid; do kill -0 \"\$(cat \"\$f\")\" 2>/dev/null && exit 0; done; exit 1); do sleep 60; done; STAMP=$STAMP SEQ=$SEQ bash scripts/dgx.sh $2"
 }
 
 job() {  # job <name> <gpu> <args...>: start train.py in the background on one GPU
@@ -61,9 +72,10 @@ running() {  # running <job-glob>: true if any job matching the glob is still al
   return 1
 }
 
-teachers_ready() {
+teachers_ready() {  # teachers_ready [names...]: default = the three of `distill`
   local t
-  for t in cityscapes bdd100k idd; do [ -f "runs/driving_dil_acdc/teachers/$t.pt" ] || return 1; done
+  [ $# -gt 0 ] || set -- cityscapes bdd100k idd
+  for t in "$@"; do [ -f "runs/driving_dil_acdc/teachers/$t.pt" ] || return 1; done
 }
 
 case "${1:-}" in
@@ -105,23 +117,29 @@ case "${1:-}" in
     ;;
   all)
     if running 'sweep_*' || running 'waiter_*'; then echo "the full project is already running (bash scripts/dgx.sh status)"; exit 1; fi
-    if ! teachers_ready; then
-      running 'teachers_*' || STAMP=$STAMP bash "$0" teachers
+    if ! teachers_ready "${SEQ_TEACHERS[@]}"; then
+      if ! running 'teachers_*'; then
+        if teachers_ready; then   # only a new teacher (ACDC rain) is missing: one short job on GPU 0
+          job teachers_missing 0 --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --only teachers
+        else
+          STAMP=$STAMP bash "$0" teachers
+        fi
+      fi
       wait_then 'teachers_*' sweep
       echo "teachers are training first; the ablation sweep starts by itself when they finish"
       exit 0
     fi
-    STAMP=$STAMP exec bash "$0" sweep
+    STAMP=$STAMP SEQ=$SEQ exec bash "$0" sweep
     ;;
   sweep)  # used by `all`
-    teachers_ready || { echo "teacher checkpoints missing: check logs/teachers_*.log"; exit 1; }
-    SW=runs/driving_dil_strong/ablations_$STAMP
+    teachers_ready "${SEQ_TEACHERS[@]}" || { echo "teacher checkpoints missing (${SEQ_TEACHERS[*]}): check logs/teachers_*.log"; exit 1; }
+    SW=$SEQ_OUT/ablations_$STAMP
     mkdir -p "$SW"
-    common=(--config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
+    common=(--config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
     echo "full project -> $SW"
     # Reuse finished `distill` runs (same config, data and teachers) instead of repeating ~7 h each.
     for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
-      src=$(ls -d runs/driving_dil_strong/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
+      src=$(ls -d "$SEQ_OUT"/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
       if [ -n "$src" ] && [ -f "$src/results.json" ] && [ ! -e "$SW/${pair##*:}" ]; then
         cp -r "$src" "$SW/${pair##*:}"; echo "reusing finished run $src as ${pair##*:}"
       fi
@@ -133,8 +151,8 @@ case "${1:-}" in
     wait_then 'sweep_gpu*' table
     ;;
   table)  # used by `all`: combined table over both GPUs' runs (trains nothing that already finished)
-    SW=runs/driving_dil_strong/ablations_$STAMP
-    "$PY" scripts/run_ablations.py --config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" \
+    SW=$SEQ_OUT/ablations_$STAMP
+    "$PY" scripts/run_ablations.py --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" \
       --set teachers.train=false --set gpu.id=0 --into "$SW" --only "${SWEEP_GPU0[@]}" "${SWEEP_GPU1[@]}"
     echo "table: $SW/ablation_table.md"
     ;;
@@ -149,5 +167,5 @@ case "${1:-}" in
     for f in logs/*.log; do [ -L "$f" ] && running "$(basename "$f" .log)" && { echo "== $f"; tr '\r' '\n' < "$f" | grep -v '^\s*$' | tail -n 3; }; done
     true
     ;;
-  *) sed -n '2,20p' "$0"; exit 1 ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
 esac
