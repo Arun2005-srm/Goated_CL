@@ -1,0 +1,23 @@
+# Domain-incremental continual distillation: Cityscapes -> IDD -> BDD100K -> ACDC rain.
+# Strong teacher/distillation recipe of driving_dil_strong.yaml. BDD100K is the 10k segmentation
+# set from BDD_100K.zip (configs/datasets/bdd100k.yaml). scripts/dgx.sh trains every teacher of
+# this sequence from scratch for each launch (teachers.dir is set per run there).
+#
+#   python train.py --config configs/cs_idd_bdd_rain.yaml --set domains.<name>.root=... (all four)
+extends: driving_dil_strong.yaml
+output_dir: runs/cs_idd_bdd_rain/goated_full
+
+domains:
+  acdc_rain: {include: datasets/acdc_rain.yaml, root: ""}   # <- ACDC root (rgb_anon/ + gt/)
+
+domain_order: [cityscapes, idd, bdd100k, acdc_rain]
+
+teachers:
+  dir: runs/cs_idd_bdd_rain/teachers
+
+protocol:
+  stages:
+    - {name: cityscapes, teacher: cityscapes, distill_on: [cityscapes], epochs: 30}
+    - {name: idd,        teacher: idd,        distill_on: [idd],        epochs: 15}
+    - {name: bdd100k,    teacher: bdd100k,    distill_on: [bdd100k],    epochs: 15}
+    - {name: acdc_rain,  teacher: acdc_rain,  distill_on: [acdc_rain],  epochs: 15}

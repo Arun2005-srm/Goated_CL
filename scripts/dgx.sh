@@ -3,19 +3,23 @@
 # "two GPUs" means two runs side by side. Pick the pair with GPUS (default "0 1"), e.g. GPUS="5 6".
 #
 #   bash scripts/dgx.sh setup              # once: venv with CUDA torch + requirements, then the tests
-#   GPUS="5 6" bash scripts/dgx.sh all     # FULL PROJECT, all datasets:
-#        Cityscapes -> BDD100K -> IDD -> ACDC rain -> ACDC night
-#        missing teachers -> every baseline + leave-one-out ablation (half per GPU)
+#   GPUS="5 6" bash scripts/dgx.sh all     # FULL PROJECT: Cityscapes -> IDD -> BDD100K -> ACDC rain
+#        new teachers trained from scratch for this launch (2 per GPU)
+#        -> every baseline + leave-one-out ablation (half per GPU)
 #        -> ablation table, comparison graphs, research figures of every experiment
-#   SEQ=rain ... all  /  SEQ=3 ... all     # 4-domain (no ACDC night) / 3-domain (no ACDC) instead
+#        Everything of one launch is in runs/cs_idd_bdd_rain/<stamp>/
+#   SEQ=all|rain|3 ... all                 # older sequences (CS->BDD->IDD[->rain[->night]]) with the
+#                                          # shared teachers in runs/driving_dil_acdc/teachers
 #   bash scripts/dgx.sh status             # GPUs, running jobs, last log lines
 #   bash scripts/dgx.sh teachers | distill # older single steps on the 3-domain sequence
 #
 # Jobs run with nohup, so they keep going after you log out.
 # Everything is time-stamped with the launch time (YYYYmmdd-HHMMSS):
 #   logs/<stamp>_<job>.log                 (logs/<job>.log always links to the newest one)
-#   runs/<sequence>/ablations_<stamp>/<experiment>/          checkpoints, metrics, plots, figures/
-#   runs/<sequence>/ablations_<stamp>/ablation_table.md and figures/   (comparison of all experiments)
+#   runs/cs_idd_bdd_rain/<stamp>/teachers/                   the teachers of this launch
+#   runs/cs_idd_bdd_rain/<stamp>/<experiment>/               checkpoints, metrics, plots, figures/
+#   runs/cs_idd_bdd_rain/<stamp>/ablation_table.md, figures/ comparison of all experiments
+#   (older SEQ values: runs/<sequence>/ablations_<stamp>/...)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,14 +29,16 @@ ROOTS=(
   --set "domains.bdd100k.root=$DATA/BDD_100K/bdd100k_seg/bdd100k/seg"
   --set "domains.idd.root=$DATA/cl_datasets/IDD"
 )
-# Teachers are shared by every sequence (a teacher depends only on its own domain).
-TEACHERS=(--set "teachers.dir=runs/driving_dil_acdc/teachers")
 PY=.venv/bin/python
 STAMP=${STAMP:-$(date +%Y%m%d-%H%M%S)}
 read -r GA GB <<< "${GPUS:-0 1}"
 GPUS="$GA $GB"
-SEQ=${SEQ:-all}
+SEQ=${SEQ:-main}
+TDIR=runs/driving_dil_acdc/teachers   # teachers shared by the older sequences and teachers/distill
 case "$SEQ" in
+  main) SEQ_CFG=configs/cs_idd_bdd_rain.yaml;       SEQ_OUT=runs/cs_idd_bdd_rain
+        SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
+        TDIR=$SEQ_OUT/$STAMP/teachers ;;   # fresh teachers for every launch
   3)    SEQ_CFG=configs/driving_dil_strong.yaml;    SEQ_OUT=runs/driving_dil_strong; SEQ_ROOTS=()
         SEQ_TEACHERS=(cityscapes bdd100k idd) ;;
   rain) SEQ_CFG=configs/driving_dil_acdc_rain.yaml; SEQ_OUT=runs/driving_dil_acdc_rain
@@ -40,8 +46,10 @@ case "$SEQ" in
   all)  SEQ_CFG=configs/driving_dil_acdc.yaml;      SEQ_OUT=runs/driving_dil_acdc
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC" --set "domains.acdc_night.root=$DATA/ACDC")
         SEQ_TEACHERS=(cityscapes bdd100k idd acdc_rain acdc_night) ;;
-  *) echo "SEQ must be all, rain or 3"; exit 1 ;;
+  *) echo "SEQ must be main, all, rain or 3"; exit 1 ;;
 esac
+TEACHERS=(--set "teachers.dir=$TDIR")
+if [ "$SEQ" = main ]; then SW=$SEQ_OUT/$STAMP; else SW=$SEQ_OUT/ablations_$STAMP; fi
 mkdir -p logs
 
 # Baselines + leave-one-out presets of scripts/run_ablations.py, half per GPU.
@@ -77,13 +85,17 @@ running() {  # running <job-glob>: true if any job matching the glob is still al
 
 missing_teachers() {  # print the teachers of the given names that have no checkpoint yet
   local t
-  for t in "$@"; do [ -f "runs/driving_dil_acdc/teachers/$t.pt" ] || echo "$t"; done
+  for t in "$@"; do [ -f "$TDIR/$t.pt" ] || echo "$t"; done
 }
 
 teachers_ready() {  # teachers_ready [names...]: default = the three of `distill`
   [ $# -gt 0 ] || set -- cityscapes bdd100k idd
   [ -z "$(missing_teachers "$@")" ]
 }
+
+if [ "${1:-}" = teachers ] || [ "${1:-}" = distill ]; then   # these always use the shared teachers
+  TDIR=runs/driving_dil_acdc/teachers; TEACHERS=(--set "teachers.dir=$TDIR")
+fi
 
 case "${1:-}" in
   setup)
@@ -128,14 +140,19 @@ case "${1:-}" in
     fi
     echo "sequence: $SEQ_CFG | GPUs: $GA and $GB | stamp: $STAMP"
     mapfile -t todo < <(missing_teachers "${SEQ_TEACHERS[@]}")
+    echo "teachers: $TDIR"
     if [ ${#todo[@]} -gt 0 ]; then
-      # Train the missing teachers first, alternating over the two GPUs (existing ones are reused).
-      i=0
-      for t in "${todo[@]}"; do
-        g=$([ $((i % 2)) -eq 0 ] && echo "$GA" || echo "$GB")
-        job "teachers_$t" "$g" --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --only teachers \
-          --set "protocol.stages=[{name: $t, teacher: $t}]"
-        i=$((i + 1))
+      # Train the missing teachers first: alternate them over the two GPUs, one after another per GPU.
+      ta=() tb=()
+      for i in "${!todo[@]}"; do
+        t=${todo[$i]}
+        if [ $((i % 2)) -eq 0 ]; then ta+=("{name: $t, teacher: $t}"); else tb+=("{name: $t, teacher: $t}"); fi
+      done
+      for side in a b; do
+        if [ $side = a ]; then g=$GA; list=$(IFS=,; echo "${ta[*]}"); else g=$GB; list=$(IFS=,; echo "${tb[*]}"); fi
+        [ -n "$list" ] || continue
+        job "teachers_gpu_$side" "$g" --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --only teachers \
+          --set "protocol.stages=[$list]" --set "output_dir=$SW/teacher_runs"
       done
       wait_then 'teachers_*' sweep
       echo "training missing teachers (${todo[*]}) first; the experiments start by themselves after that"
@@ -147,12 +164,11 @@ case "${1:-}" in
     if ! teachers_ready "${SEQ_TEACHERS[@]}"; then
       echo "teacher checkpoints missing: $(missing_teachers "${SEQ_TEACHERS[@]}" | tr '\n' ' ')- check logs/teachers_*.log"; exit 1
     fi
-    SW=$SEQ_OUT/ablations_$STAMP
     mkdir -p "$SW"
     common=(--config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
     echo "full project -> $SW"
-    # Reuse finished `distill` runs of the same sequence (same config, data and teachers).
-    for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
+    # Older sequences: reuse finished `distill` runs (same config, data and teachers). Never for main.
+    [ "$SEQ" = main ] || for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
       src=$(ls -d "$SEQ_OUT"/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
       if [ -n "$src" ] && [ -f "$src/results.json" ] && [ ! -e "$SW/${pair##*:}" ]; then
         cp -r "$src" "$SW/${pair##*:}"; echo "reusing finished run $src as ${pair##*:}"
@@ -165,7 +181,6 @@ case "${1:-}" in
     wait_then 'sweep_gpu*' report
     ;;
   report)  # used by `all` (or by hand: STAMP=<stamp> bash scripts/dgx.sh report): table + all graphs
-    SW=$SEQ_OUT/ablations_$STAMP
     "$PY" scripts/run_ablations.py --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" \
       --set teachers.train=false --set "gpu.id=$GA" --into "$SW" --only "${SWEEP_A[@]}" "${SWEEP_B[@]}"
     echo "table: $SW/ablation_table.md"
@@ -190,5 +205,5 @@ case "${1:-}" in
     for f in logs/*.log; do [ -L "$f" ] && running "$(basename "$f" .log)" && { echo "== $f"; tr '\r' '\n' < "$f" | grep -v '^\s*$' | tail -n 3; }; done
     true
     ;;
-  *) sed -n '2,18p' "$0"; exit 1 ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
 esac
