@@ -5,6 +5,7 @@
     python train.py --config configs/driving_cs_bdd_idd.yaml --only eda
 """
 import argparse
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -38,11 +39,38 @@ def main():
                    help="write directly into output_dir (no timestamped sub-folder); used by run_ablations.py")
     a = p.parse_args()
     cfg = validate(load_config(a.config, a.set))
-    pin_single_gpu(cfg)  # before torch touches CUDA: this process sees exactly one GPU
-    from goated.pipeline import run
-    cfg["output_dir"] = run_dir(cfg["output_dir"], a)
-    print(f"[run] output folder: {cfg['output_dir']}")
-    run(cfg, only=None if a.only == "distill" else a.only, resume=a.resume)
+    lock = None
+    if a.exact_output_dir and not a.resume:
+        # Two sweep processes may reach the same experiment folder: the first one owns it.
+        out = Path(cfg["output_dir"])
+        if (out / "results.json").exists():
+            print(f"[run] {out} already has results.json: skipping")
+            return
+        lock = out / ".running"
+        if lock.exists() and _alive(lock.read_text().strip()):
+            print(f"[run] {out} is being run by pid {lock.read_text().strip()}: skipping")
+            return
+        out.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(os.getpid()))
+    try:
+        pin_single_gpu(cfg)  # before torch touches CUDA: this process sees exactly one GPU
+        from goated.pipeline import run
+        cfg["output_dir"] = run_dir(cfg["output_dir"], a)
+        print(f"[run] output folder: {cfg['output_dir']}")
+        run(cfg, only=None if a.only == "distill" else a.only, resume=a.resume)
+    finally:
+        if lock is not None:
+            lock.unlink(missing_ok=True)
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:      # exists, owned by another user
+        return True
+    except (ValueError, OSError):  # no such process (or not a pid)
+        return False
 
 
 if __name__ == "__main__":
