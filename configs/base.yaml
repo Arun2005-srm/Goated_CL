@@ -173,7 +173,8 @@ hparams:
     replay_every: 1             # steps between replay batches
     replay_batch: 2             # stored images added to every replayed batch
     confidence: 0.7             # label-free runs: teacher argmax below this confidence -> ignore
-  restore: {p: 0.01}
+  restore: {p: 0.0001, first_stage: false}  # per-step reset prob.; CoTTA's 0.01 is for short test-time
+                                            # adaptation and erases learning over thousands of steps
   aug_pseudo: {threshold: 0.7}
 
 reporting: {num_predictions: 4}

@@ -49,7 +49,7 @@ data-origin labels are needed.
 | 8 | `auto_domain_routing` | Soft "is this image external to `T_t`?" score from the teacher's own BN running statistics. Replaces SE2D's data-origin labels | **new** |
 | 9 | `entropy_gated_fusion` | Per-pixel confidence-weighted fusion of {current teacher, old student, echoes} into one target; off sums the KD terms with fixed weights | **new** |
 | 10 | `exemplar_replay` | Standard experience replay: a reservoir sample of real images per stage (`hparams.replay.per_stage`) with stored hard targets (teacher argmax above `confidence`, or GT under `supervised_ce`). Each step mixes `replay_batch` past images in and trains the whole student on them with CE | ER (replaces Gaussian class-prototype replay) |
-| 11 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student | DoSe / CoTTA |
+| 11 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student, from stage 2 on (`hparams.restore.p` = 0.0001 per step; CoTTA's 0.01 erased learning over our thousands of steps) | DoSe / CoTTA |
 | 12 | `aug_pseudo_label` | CE on flip-averaged teacher pseudo-labels (DoSe Eq. 8–9) | DoSe |
 | 13 | `supervised_ce` | Ground-truth CE (turns CD into supervised DIL; off by default) | baseline |
 

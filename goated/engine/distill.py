@@ -136,7 +136,10 @@ class GoatedDistiller:
         k_layers = h["prototypes"]["layers"]
         s_rec = BNStatRecorder(self.student, k_layers) if self.bank else None
         o_rec = BNStatRecorder(self.old, k_layers) if (self.bank and c["bn_layer_distill"] and old_on) else None
-        restore = StochasticRestore(self.student, h["restore"]["p"]) if c["stochastic_restore"] else None
+        # Restore pulls weights back to the stage-start student. In stage 1 that is only the ImageNet
+        # initialisation (nothing learned yet to protect), so it is off there unless asked for.
+        restore = StochasticRestore(self.student, h["restore"]["p"]) if (
+            c["stochastic_restore"] and (si > 0 or h["restore"].get("first_stage", False))) else None
         W = h["weights"]
         route_log = {}
         hr = h["replay"]
