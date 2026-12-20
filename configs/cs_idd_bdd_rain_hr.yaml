@@ -1,0 +1,44 @@
+# High-resolution main experiments: Cityscapes -> IDD -> BDD100K -> ACDC rain.
+# One uniform setup for every domain and every method (for the paper):
+#   * images resized to the full Cityscapes resolution 1024x2048 (every domain)
+#   * training crops 512x1024 (teachers: scale 0.5-2.0 + colour jitter; students: scale 0.75-1.5)
+#   * evaluation at the full 1024x2048
+#   * teachers: 60 epochs each, batch 8, trained WITHOUT the feature cache so the crop / scale /
+#     colour augmentation is really applied (the cache skips them)
+#   * students: 30 epochs in every stage
+# scripts/dgx.sh (SEQ=hr) trains fresh teachers per launch into runs/cs_idd_bdd_rain_hr/<stamp>/.
+extends: cs_idd_bdd_rain.yaml
+output_dir: runs/cs_idd_bdd_rain_hr/goated_full
+
+loader: {batch_size: 4, num_workers: 8, pin_memory: true}
+
+transforms:
+  train:
+    - {name: resize, size: [1024, 2048]}
+    - {name: random_scale, scale: [0.5, 2.0]}
+    - {name: random_crop, size: [512, 1024]}
+    - {name: random_horizontal_flip, p: 0.5}
+    - {name: color_jitter, brightness: 0.3, contrast: 0.3, saturation: 0.3}
+    - {name: normalize}
+  distill:                 # fixed 512x1024 output, so replay batches concatenate
+    - {name: resize, size: [1024, 2048]}
+    - {name: random_scale, scale: [0.75, 1.5]}
+    - {name: random_crop, size: [512, 1024]}
+    - {name: random_horizontal_flip, p: 0.5}
+    - {name: normalize}
+  eval:
+    - {name: resize, size: [1024, 2048]}
+    - {name: normalize}
+
+eval: {batch_size: 2}      # full-resolution ViT attention is memory hungry
+
+teachers:
+  dir: runs/cs_idd_bdd_rain_hr/teachers
+  feature_cache: {enabled: false}
+
+protocol:
+  stages:
+    - {name: cityscapes, teacher: cityscapes, distill_on: [cityscapes], epochs: 30}
+    - {name: idd,        teacher: idd,        distill_on: [idd],        epochs: 30}
+    - {name: bdd100k,    teacher: bdd100k,    distill_on: [bdd100k],    epochs: 30}
+    - {name: acdc_rain,  teacher: acdc_rain,  distill_on: [acdc_rain],  epochs: 30}

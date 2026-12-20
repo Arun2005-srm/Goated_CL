@@ -8,6 +8,9 @@
 #        -> every baseline + leave-one-out ablation (half per GPU)
 #        -> ablation table, comparison graphs, research figures of every experiment
 #        Everything of one launch is in runs/cs_idd_bdd_rain/<stamp>/
+#   SEQ=hr GPUS="5 6" ... all            # HIGH-RES main experiments (1024x2048, 30 epochs per stage):
+#        fresh teachers -> goated_full, finetune_supervised, se2d, dose_style -> report
+#        everything in runs/cs_idd_bdd_rain_hr/<stamp>/
 #   SEQ=all|rain|3 ... all                 # older sequences (CS->BDD->IDD[->rain[->night]]) with the
 #                                          # shared teachers in runs/driving_dil_acdc/teachers
 #   bash scripts/dgx.sh status             # GPUs, running jobs, last log lines
@@ -39,6 +42,9 @@ case "$SEQ" in
   main) SEQ_CFG=configs/cs_idd_bdd_rain.yaml;       SEQ_OUT=runs/cs_idd_bdd_rain
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
         TDIR=$SEQ_OUT/$STAMP/teachers ;;   # fresh teachers for every launch
+  hr)   SEQ_CFG=configs/cs_idd_bdd_rain_hr.yaml;    SEQ_OUT=runs/cs_idd_bdd_rain_hr   # 1024x2048, 30 ep/stage
+        SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
+        TDIR=$SEQ_OUT/$STAMP/teachers ;;   # fresh teachers for every launch
   3)    SEQ_CFG=configs/driving_dil_strong.yaml;    SEQ_OUT=runs/driving_dil_strong; SEQ_ROOTS=()
         SEQ_TEACHERS=(cityscapes bdd100k idd) ;;
   rain) SEQ_CFG=configs/driving_dil_acdc_rain.yaml; SEQ_OUT=runs/driving_dil_acdc_rain
@@ -46,10 +52,10 @@ case "$SEQ" in
   all)  SEQ_CFG=configs/driving_dil_acdc.yaml;      SEQ_OUT=runs/driving_dil_acdc
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC" --set "domains.acdc_night.root=$DATA/ACDC")
         SEQ_TEACHERS=(cityscapes bdd100k idd acdc_rain acdc_night) ;;
-  *) echo "SEQ must be main, all, rain or 3"; exit 1 ;;
+  *) echo "SEQ must be main, hr, all, rain or 3"; exit 1 ;;
 esac
 TEACHERS=(--set "teachers.dir=$TDIR")
-if [ "$SEQ" = main ]; then SW=$SEQ_OUT/$STAMP; else SW=$SEQ_OUT/ablations_$STAMP; fi
+if [ "$SEQ" = main ] || [ "$SEQ" = hr ]; then SW=$SEQ_OUT/$STAMP; else SW=$SEQ_OUT/ablations_$STAMP; fi
 mkdir -p logs
 
 # Baselines + leave-one-out presets of scripts/run_ablations.py, half per GPU.
@@ -58,6 +64,9 @@ SWEEP_B=(self_distillation dose_style no_exemplar_buffer no_stats_aware_prototyp
          no_entropy_gated_fusion no_exemplar_replay)
 # Experiments that also get the inference-based research figures (confusion, t-SNE, predictions).
 FULL_FIGURES=(goated_full no_exemplar_replay)
+if [ "$SEQ" = hr ]; then   # main experiments only: the method + 3 baselines (heavy + light run per GPU)
+  SWEEP_A=(goated_full finetune_supervised); SWEEP_B=(se2d dose_style); FULL_FIGURES=(goated_full)
+fi
 
 bg() {  # bg <name> <cmd...>: run any command with nohup, time-stamped log + pid file
   local name=$1; shift
@@ -169,7 +178,7 @@ case "${1:-}" in
     common=(--config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
     echo "full project -> $SW"
     # Older sequences: reuse finished `distill` runs (same config, data and teachers). Never for main.
-    [ "$SEQ" = main ] || for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
+    [ "$SEQ" = main ] || [ "$SEQ" = hr ] || for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
       src=$(ls -d "$SEQ_OUT"/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
       if [ -n "$src" ] && [ -f "$src/results.json" ] && [ ! -e "$SW/${pair##*:}" ]; then
         cp -r "$src" "$SW/${pair##*:}"; echo "reusing finished run $src as ${pair##*:}"
