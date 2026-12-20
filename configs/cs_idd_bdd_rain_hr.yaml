@@ -32,9 +32,15 @@ transforms:
 
 eval: {batch_size: 2}      # full-resolution ViT attention is memory hungry
 
+# Full-resolution validation costs ~2.6 s per 2 images on this server (6-25 min per epoch), so
+# validate every 5 epochs (and always on the last epoch). Training itself is unchanged; the final
+# test matrix R is always computed on the full test splits.
+distill: {eval_every: 5}
+
 teachers:
   dir: runs/cs_idd_bdd_rain_hr/teachers
   feature_cache: {enabled: false}
+  eval_every: 5
 
 protocol:
   stages:
