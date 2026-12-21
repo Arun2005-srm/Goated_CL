@@ -75,6 +75,19 @@ def num(v):
         return float("nan")
 
 
+def line(ax, x, y, *args, **kw):
+    """Plot only the finite points, joined. Validation runs every N epochs, so the other epochs
+    are NaN, and a NaN-broken line would leave single, invisible points."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    ok = np.isfinite(y)
+    if not ok.any():
+        return
+    if not ok.all():
+        kw.setdefault("marker", "o")
+        kw.setdefault("ms", 3)
+    ax.plot(x[ok], y[ok], *args, **kw)
+
+
 def read_csv(path):
     if not Path(path).exists():
         return []
@@ -122,7 +135,7 @@ def teacher_curves(sv, cfg, run):
         for i, (name, log) in enumerate(logs.items()):
             ep = [r["epoch"] for r in log]
             for k, lab, ls in keys:
-                ax.plot(ep, [num(r.get(k)) for r in log], ls=ls, color=PAL[i], label=f"{name} {lab}")
+                line(ax, ep, [num(r.get(k)) for r in log], ls=ls, color=PAL[i], label=f"{name} {lab}")
         ax.set_title(title)
         ax.set_xlabel("epoch")
         ax.legend()
@@ -132,13 +145,13 @@ def teacher_curves(sv, cfg, run):
         ep = [r["epoch"] for r in log]
         fig, axes = plt.subplots(1, 3, figsize=(12, 3.4))
         axes[0].plot(ep, [num(r["train_loss"]) for r in log], label="train")
-        axes[0].plot(ep, [num(r.get("val_loss")) for r in log], "--", label="val")
+        line(axes[0], ep, [num(r.get("val_loss")) for r in log], "--", label="val")
         axes[0].set_title("Loss")
         axes[1].plot(ep, [num(r["train_acc"]) for r in log], label="train")
-        axes[1].plot(ep, [num(r.get("val_acc")) for r in log], "--", label="val")
+        line(axes[1], ep, [num(r.get("val_acc")) for r in log], "--", label="val")
         axes[1].set_title("Pixel accuracy (%)")
         for k in ("val_miou", "val_mf1", "val_biou"):
-            axes[2].plot(ep, [num(r.get(k)) for r in log], label=k[4:])
+            line(axes[2], ep, [num(r.get(k)) for r in log], label=k[4:])
         axes[2].set_title("Validation metrics (%)")
         for ax in axes:
             ax.set_xlabel("epoch")
@@ -162,8 +175,7 @@ def student_curves(sv, cfg, run):
     def panel(ax, title, series, log=False, ylabel=None):
         for k, lab, kw in series:
             y = col(k)
-            if np.isfinite(y).any():
-                ax.plot(x, y, marker=".", ms=3, label=lab, **kw)
+            line(ax, x, y, marker=".", ms=3, label=lab, **kw)
         shade_stages(ax, st)
         ax.set_xlim(0.5, len(hist) + 0.5)
         ax.set_title(title, pad=14)

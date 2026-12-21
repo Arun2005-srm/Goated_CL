@@ -72,7 +72,9 @@ def _plots(out, R, domains, history):
     bounds = [i + 0.5 for i in range(len(history) - 1) if history[i]["stage"] != history[i + 1]["stage"]]
     for ax, (title, ks) in zip(axes, panels):
         for k in ks:
-            ax.plot(range(1, len(history) + 1), g(k), marker=".", label=k)
+            y = np.asarray(g(k), float); x = np.arange(1, len(history) + 1); ok = np.isfinite(y)
+            if ok.any():   # skip epochs without validation (eval_every > 1) instead of breaking the line
+                ax.plot(x[ok], y[ok], marker=".", label=k)
         for b in bounds:
             ax.axvline(b + 1, color="grey", ls=":", lw=1)
         ax.set_title(title); ax.set_xlabel("epoch (all stages; dotted = new stage)"); ax.legend(fontsize=7)
