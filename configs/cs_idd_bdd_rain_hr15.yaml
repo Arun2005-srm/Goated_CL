@@ -1,0 +1,58 @@
+# 15-class protocol: Cityscapes -> IDD -> BDD100K -> ACDC rain, high resolution (as _hr).
+# One shared label set for all four datasets. Every class a dataset labels is mapped to one of the
+# 15; only pixels a dataset never labelled stay ignored (255):
+#   Cityscapes ~9% (ego vehicle, image border / out of ROI, static, dynamic, unlabeled)
+#   ACDC rain  ~8% (its own unlabelled id 0)
+#   BDD100K   ~18% (its masks only hold its 19 classes; the rest was never labelled)
+#   IDD         0% (every level-3 class is mapped)
+# ACDC uses its full gt_labelIds masks (Cityscapes label ids) instead of gt_labelTrainIds.
+#
+#   SEQ=hr15 GPUS="5 6" bash scripts/dgx.sh teachers_only     # the 4 teachers
+#   SEQ=hr15 GPUS="5 6" STAMP=<that stamp> bash scripts/dgx.sh all   # students (teachers reused)
+extends: cs_idd_bdd_rain_hr.yaml
+output_dir: runs/cs_idd_bdd_rain_hr15/goated_full
+
+classes: [road, sidewalk, building, barrier, pole, traffic_light, traffic_sign, vegetation, terrain, sky,
+          person, rider, car, large_vehicle, two_wheeler]
+colors: [[128,64,128], [244,35,232], [70,70,70], [190,153,153], [153,153,153], [250,170,30], [220,220,0],
+         [107,142,35], [152,251,152], [70,130,180], [220,20,60], [255,0,0], [0,0,142], [0,60,100],
+         [119,11,32]]
+
+# 0 road, 1 sidewalk, 2 building, 3 barrier (wall+fence), 4 pole, 5 traffic light, 6 traffic sign,
+# 7 vegetation, 8 terrain, 9 sky, 10 person, 11 rider, 12 car, 13 large vehicle (truck+bus+train),
+# 14 two-wheeler (motorcycle+bicycle)
+domains:
+  cityscapes:   # Cityscapes label ids
+    label_map: {7: 0, 9: 0, 10: 0,            # road, parking, rail track
+                8: 1, 6: 1,                    # sidewalk, ground
+                11: 2, 15: 2, 16: 2,           # building, bridge, tunnel
+                12: 3, 13: 3, 14: 3,           # wall, fence, guard rail
+                17: 4, 18: 4,                  # pole, polegroup
+                19: 5, 20: 6, 21: 7, 22: 8, 23: 9, 24: 10, 25: 11,
+                26: 12, 29: 12,                # car, caravan
+                27: 13, 28: 13, 31: 13, 30: 13,  # truck, bus, train, trailer
+                32: 14, 33: 14}                # motorcycle, bicycle
+  acdc_rain:    # same Cityscapes label ids, from the full labelId masks
+    label_map: {7: 0, 9: 0, 10: 0, 8: 1, 6: 1, 11: 2, 15: 2, 16: 2, 12: 3, 13: 3, 14: 3, 17: 4, 18: 4,
+                19: 5, 20: 6, 21: 7, 22: 8, 23: 9, 24: 10, 25: 11, 26: 12, 29: 12, 27: 13, 28: 13, 31: 13,
+                30: 13, 32: 14, 33: 14}
+    splits:
+      train: {masks: "gt/rain/train/{parent}/{stem}_gt_labelIds.png"}
+      test: {masks: "gt/rain/val/{parent}/{stem}_gt_labelIds.png"}
+  idd:          # IDD level-3 ids
+    label_map: {0: 0, 1: 0,                    # road, drivable fallback
+                2: 1, 13: 1,                   # sidewalk, curb
+                22: 2, 23: 2, 17: 2,           # building, bridge/tunnel, billboard
+                14: 3, 15: 3, 16: 3, 21: 3,    # wall, fence, guard rail, obstacle-structure-barrier fallback
+                20: 4, 19: 5, 18: 6, 24: 7,
+                3: 8,                          # non-drivable fallback -> terrain
+                25: 9, 4: 10, 5: 11,
+                9: 12, 8: 12,                  # car, autorickshaw
+                10: 13, 11: 13, 12: 13,        # truck, bus, vehicle fallback
+                6: 14, 7: 14}                  # motorcycle, bicycle
+  bdd100k:      # BDD100K Cityscapes-19 train ids
+    label_map: {0: 0, 1: 1, 2: 2, 3: 3, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7, 9: 8, 10: 9, 11: 10, 12: 11,
+                13: 12, 14: 13, 15: 13, 16: 13, 17: 14, 18: 14}
+
+teachers:
+  dir: runs/cs_idd_bdd_rain_hr15/teachers

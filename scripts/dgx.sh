@@ -11,6 +11,8 @@
 #   SEQ=hr GPUS="5 6" ... all            # HIGH-RES main experiments (1024x2048, 30 epochs per stage):
 #        fresh teachers -> goated_full, finetune_supervised, se2d, dose_style -> report
 #        everything in runs/cs_idd_bdd_rain_hr/<stamp>/
+#   SEQ=hr15 GPUS="5 6" ... teachers_only  # 15-class protocol: only the 4 teachers
+#   SEQ=hr15 GPUS="5 6" STAMP=<stamp> ... all  # then the 4 main experiments with those teachers
 #   SEQ=all|rain|3 ... all                 # older sequences (CS->BDD->IDD[->rain[->night]]) with the
 #                                          # shared teachers in runs/driving_dil_acdc/teachers
 #   bash scripts/dgx.sh status             # GPUs, running jobs, last log lines
@@ -42,6 +44,9 @@ case "$SEQ" in
   main) SEQ_CFG=configs/cs_idd_bdd_rain.yaml;       SEQ_OUT=runs/cs_idd_bdd_rain
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
         TDIR=$SEQ_OUT/$STAMP/teachers ;;   # fresh teachers for every launch
+  hr15) SEQ_CFG=configs/cs_idd_bdd_rain_hr15.yaml;  SEQ_OUT=runs/cs_idd_bdd_rain_hr15  # 15 classes, high-res
+        SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
+        TDIR=$SEQ_OUT/$STAMP/teachers ;;
   hr)   SEQ_CFG=configs/cs_idd_bdd_rain_hr.yaml;    SEQ_OUT=runs/cs_idd_bdd_rain_hr   # 1024x2048, 30 ep/stage
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC"); SEQ_TEACHERS=(cityscapes idd bdd100k acdc_rain)
         TDIR=$SEQ_OUT/$STAMP/teachers ;;   # fresh teachers for every launch
@@ -52,10 +57,10 @@ case "$SEQ" in
   all)  SEQ_CFG=configs/driving_dil_acdc.yaml;      SEQ_OUT=runs/driving_dil_acdc
         SEQ_ROOTS=(--set "domains.acdc_rain.root=$DATA/ACDC" --set "domains.acdc_night.root=$DATA/ACDC")
         SEQ_TEACHERS=(cityscapes bdd100k idd acdc_rain acdc_night) ;;
-  *) echo "SEQ must be main, hr, all, rain or 3"; exit 1 ;;
+  *) echo "SEQ must be main, hr, hr15, all, rain or 3"; exit 1 ;;
 esac
 TEACHERS=(--set "teachers.dir=$TDIR")
-if [ "$SEQ" = main ] || [ "$SEQ" = hr ]; then SW=$SEQ_OUT/$STAMP; else SW=$SEQ_OUT/ablations_$STAMP; fi
+if [ "$SEQ" = main ] || [ "$SEQ" = hr ] || [ "$SEQ" = hr15 ]; then SW=$SEQ_OUT/$STAMP; else SW=$SEQ_OUT/ablations_$STAMP; fi
 mkdir -p logs
 
 # Baselines + leave-one-out presets of scripts/run_ablations.py, half per GPU.
@@ -64,7 +69,7 @@ SWEEP_B=(self_distillation dose_style no_exemplar_buffer no_stats_aware_prototyp
          no_entropy_gated_fusion no_exemplar_replay)
 # Experiments that also get the inference-based research figures (confusion, t-SNE, predictions).
 FULL_FIGURES=(goated_full no_exemplar_replay)
-if [ "$SEQ" = hr ]; then   # main experiments only: the method + 3 baselines (heavy + light run per GPU)
+if [ "$SEQ" = hr ] || [ "$SEQ" = hr15 ]; then   # main experiments only: the method + 3 baselines (heavy + light run per GPU)
   SWEEP_A=(goated_full finetune_supervised); SWEEP_B=(se2d dose_style); FULL_FIGURES=(goated_full)
 fi
 
@@ -144,8 +149,8 @@ case "${1:-}" in
     job distill_no_replay "$GB" --config configs/driving_dil_strong.yaml "${ROOTS[@]}" "${TEACHERS[@]}" \
       --set teachers.train=false --set components.exemplar_replay=false --name no_exemplar_replay
     ;;
-  all)
-    if running 'sweep_*' || running 'waiter_*' || running 'teachers_*'; then
+  all|teachers_only)   # teachers_only: train the sequence's teachers and stop (no experiments)
+    if running 'teachers_*' || { [ "$1" = all ] && { running 'sweep_*' || running 'waiter_sweep'; }; }; then
       echo "the full project is already running (bash scripts/dgx.sh status)"; exit 1
     fi
     echo "sequence: $SEQ_CFG | GPUs: $GA and $GB | stamp: $STAMP"
@@ -164,10 +169,15 @@ case "${1:-}" in
         job "teachers_gpu_$side" "$g" --config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --only teachers \
           --set "protocol.stages=[$list]" --set "output_dir=$SW/teacher_runs"
       done
+      if [ "$1" = teachers_only ]; then
+        echo "training teachers (${todo[*]}) -> $TDIR; experiments are NOT started (stamp $STAMP)"
+        exit 0
+      fi
       wait_then 'teachers_*' sweep
       echo "training missing teachers (${todo[*]}) first; the experiments start by themselves after that"
       exit 0
     fi
+    [ "$1" = teachers_only ] && { echo "all teachers of $TDIR already exist"; exit 0; }
     exec bash "$0" sweep
     ;;
   sweep)  # used by `all`
@@ -178,7 +188,7 @@ case "${1:-}" in
     common=(--config "$SEQ_CFG" "${ROOTS[@]}" "${SEQ_ROOTS[@]}" "${TEACHERS[@]}" --set teachers.train=false --into "$SW")
     echo "full project -> $SW"
     # Older sequences: reuse finished `distill` runs (same config, data and teachers). Never for main.
-    [ "$SEQ" = main ] || [ "$SEQ" = hr ] || for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
+    [ "$SEQ" = main ] || [ "$SEQ" = hr ] || [ "$SEQ" = hr15 ] || for pair in "full:goated_full" "no_exemplar_replay:no_exemplar_replay"; do
       src=$(ls -d "$SEQ_OUT"/goated_full/*_"${pair%%:*}" 2>/dev/null | sort | tail -n 1 || true)
       if [ -n "$src" ] && [ -f "$src/results.json" ] && [ ! -e "$SW/${pair##*:}" ]; then
         cp -r "$src" "$SW/${pair##*:}"; echo "reusing finished run $src as ${pair##*:}"
