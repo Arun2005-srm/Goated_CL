@@ -7,12 +7,13 @@ from pathlib import Path
 import time
 import torch
 
-from ..config import build_stages, teacher_domains
+from ..config import COMPONENTS, build_stages, teacher_domains
 from ..data.dataset import make_loader
 from ..models.segmenter import Segmenter, count_params
 from ..components.losses import class_trust_kd, multi_source_kd, pseudo_label_ce, supervised_ce
 from ..components.prototypes import BNStatRecorder, DomainPrototypeBank, TeacherRouter, layer_distance
 from ..components.memory import ExemplarBuffer, ReplayMemory, StochasticRestore, vog_scores, entropy_scores
+from ..components.replay_guard import ReplayGuard
 from .common import (Meter, amp_ctx, build_optimizer, make_scaler, postfix, progress, build_scheduler, combine_metrics, evaluate,
                      format_epoch, write_json)
 from .access import TeacherAccessGuard
@@ -40,6 +41,7 @@ class GoatedDistiller:
         self.buffer = ExemplarBuffer(h["buffer"]["per_stage"], h["buffer"]["echo_topk"], h["buffer"]["echo_stride"],
                                      store_labels=c["supervised_ce"]) if c["exemplar_buffer"] else None
         self.memory = ReplayMemory(h["replay"]["per_stage"], cfg["seed"]) if c["exemplar_replay"] else None
+        self.replay_guard = ReplayGuard(self.student, h["guard"], cfg["seed"]) if c["replay_guard"] else None
         self.R, self.history, self.start_stage = [], [], 0
         self.guard = TeacherAccessGuard(cfg, self.stages, self.out)
         total, trainable = count_params(self.student)
@@ -47,7 +49,8 @@ class GoatedDistiller:
             "components": c, "student_params": total, "student_trainable": trainable,
             "constructed": {"bn_prototype_bank": self.bank is not None and self.bank.mode,
                             "exemplar_buffer": self.buffer is not None,
-                            "replay_memory": self.memory is not None}})
+                            "replay_memory": self.memory is not None,
+                            "replay_guard": self.replay_guard is not None and self.replay_guard.blocks}})
 
     # ------------------------------------------------------------------ checkpointing
     def save(self, si):
@@ -56,18 +59,21 @@ class GoatedDistiller:
                     "bank": self.bank.state_dict() if self.bank else None,
                     "buffer": self.buffer.state_dict() if self.buffer else None,
                     "memory": self.memory.state_dict() if self.memory else None,
+                    "replay_guard": self.replay_guard.state_dict() if self.replay_guard else None,
                     "R": self.R, "history": self.history, "components": self.comp}, self.out / "last.pt")
 
     def resume(self, path):
         ck = torch.load(path, map_location="cpu", weights_only=False)
-        if ck["components"] != self.comp:
+        # switches added after the checkpoint was written count as off
+        if {**dict.fromkeys(COMPONENTS, False), **ck["components"]} != self.comp:
             raise ValueError("Resume needs the same component switches as the checkpoint")
         self.student.load_state_dict(ck["student"])
         if ck["old"] is not None:
             self.old = deepcopy(self.student)
             self.old.load_state_dict(ck["old"])
             self._freeze(self.old)
-        for obj, key in ((self.bank, "bank"), (self.buffer, "buffer"), (self.memory, "memory")):
+        for obj, key in ((self.bank, "bank"), (self.buffer, "buffer"), (self.memory, "memory"),
+                         (self.replay_guard, "replay_guard")):
             if obj is not None and ck.get(key) is not None:
                 obj.load_state_dict(ck[key])
         self.R, self.history, self.start_stage = ck["R"], ck["history"], ck["stage"] + 1
@@ -192,6 +198,8 @@ class GoatedDistiller:
         route_log = {}
         hr = h["replay"]
         self.student.train()
+        if self.replay_guard is not None:
+            self.replay_guard.start_stage(stage["name"])
         step = 0
         for ep in range(stage["epochs"]):
             t0, agg = time.time(), {}
@@ -335,7 +343,16 @@ class GoatedDistiller:
                 loss = sum(losses.values()) if losses else torch.zeros((), device=dev)
                 opt.zero_grad(set_to_none=True)
                 if loss.requires_grad:
-                    scaler.scale(loss).backward()
+                    # Component 15 needs a replay gradient, so it is idle in stage 1 (nothing stored yet).
+                    kd_keys = [k for k in ("kd_current", "kd_trust", *(("aug_pseudo",) if h["guard"]["guard_pseudo"] else ()))
+                               if k in losses] if self.replay_guard is not None else []
+                    guarded = sum(losses[k] for k in kd_keys) if kd_keys else None
+                    if guarded is not None and guarded.requires_grad and "replay_ce" in losses \
+                            and losses["replay_ce"].requires_grad:
+                        rest = [v for k, v in losses.items() if k not in kd_keys and k != "replay_ce"]
+                        self.replay_guard.backward(guarded, losses["replay_ce"], sum(rest) if rest else None, scaler, ep + 1)
+                    else:
+                        scaler.scale(loss).backward()
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(params, dc.get("grad_clip", 5.0))
                     scaler.step(opt)
@@ -388,6 +405,19 @@ class GoatedDistiller:
             if trust_n:
                 extra["teacher trust (mean w)"] = ", ".join(f"{n}={float(v) / trust_n:.3f}"
                                                             for n, v in zip(trust_names, trust_log))
+            if self.replay_guard is not None:
+                self.replay_guard.flush(ep + 1)
+                rows = [r for r in self.replay_guard.rows if r["stage"] == stage["name"] and r["epoch"] == ep + 1]
+                if rows:
+                    for b in self.replay_guard.blocks:
+                        rb = [r for r in rows if r["block"] == b]
+                        m = sum(r["steps"] for r in rb)
+                        for k in ("cos_mean", "conflict_rate", "act_rate"):
+                            rec[f"guard_{k}_{b}"] = sum(r[k] * r["steps"] for r in rb) / m
+                    extra["replay guard (cos | conflict %)"] = ", ".join(
+                        f"{b}={rec[f'guard_cos_mean_{b}']:+.3f} | {100 * rec[f'guard_conflict_rate_{b}']:.0f}%"
+                        for b in self.replay_guard.blocks)
+                self.replay_guard.write(self.out)
             if self.memory is not None:
                 extra["replay memory"] = f"{len(self.memory)} images over {len(self.memory.buckets)} stage(s)"
             if self.buffer is not None:
@@ -406,7 +436,8 @@ class GoatedDistiller:
                 "class_trust_mean_weight": dict(zip(trust_names, (trust_log / trust_n).tolist())) if trust_n else None,
                 "prototype_bank": self.bank.summary() if self.bank else None,
                 "buffer": self.buffer.summary() if self.buffer else None,
-                "replay_memory": self.memory.summary() if self.memory else None}
+                "replay_memory": self.memory.summary() if self.memory else None,
+                "replay_guard": self.replay_guard.summary().get(stage["name"]) if self.replay_guard else None}
         print(f"[stage {stage['name']}] diagnostics: {diag}")
         del teacher, router, past, trust
         tp_cur = tp_mem = None

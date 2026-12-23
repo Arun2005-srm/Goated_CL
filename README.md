@@ -110,7 +110,8 @@ builds no buffers, runs no forward pass and adds no loss.
 | `teacher_echo` | new | `exemplar_replay` | ER (plain replay) |
 | `bn_layer_distill` | DoSe | `stochastic_restore` | DoSe / CoTTA |
 | `bn_domain_prototypes` | DoSe | `aug_pseudo_label` | DoSe |
-| `supervised_ce` | baseline | | |
+| `supervised_ce` | baseline | `class_trust_kd` | new |
+| `replay_guard` | A-GEM rule on KD | | |
 
 ```bash
 python train.py --config configs/driving_dil.yaml --set components.teacher_echo=false --set output_dir=runs/no_echo

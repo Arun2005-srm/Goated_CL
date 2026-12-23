@@ -8,7 +8,7 @@ COMPONENTS = (
     "teacher_kd", "old_student_kd", "exemplar_buffer", "teacher_echo",
     "bn_layer_distill", "bn_domain_prototypes", "stats_aware_prototypes",
     "auto_domain_routing", "entropy_gated_fusion", "exemplar_replay",
-    "stochastic_restore", "aug_pseudo_label", "supervised_ce", "class_trust_kd",
+    "stochastic_restore", "aug_pseudo_label", "supervised_ce", "class_trust_kd", "replay_guard",
 )
 
 
@@ -112,6 +112,21 @@ def validate(cfg):
     if comps["class_trust_kd"] and cfg["protocol"].get("strict_teacher_access"):
         raise ValueError("protocol.strict_teacher_access allows only the current teacher; class_trust_kd queries "
                          "the frozen teachers of every stage seen so far")
+    if comps["replay_guard"]:
+        g = cfg["hparams"]["guard"]
+        if not (comps["teacher_kd"] and comps["exemplar_replay"]):
+            raise ValueError("replay_guard compares the KD gradient with the replay gradient: enable teacher_kd "
+                             "and exemplar_replay")
+        for key, allowed in (("when", ("conflict", "random", "never")), ("action", ("project", "drop")),
+                             ("scope", ("block", "all"))):
+            if g[key] not in allowed:
+                raise ValueError(f"hparams.guard.{key} must be one of {allowed}, got {g[key]!r}")
+        if not 0 <= float(g["ref_momentum"]) < 1:
+            raise ValueError("hparams.guard.ref_momentum must be in [0, 1)")
+        if int(g["log_every"]) < 1:
+            raise ValueError("hparams.guard.log_every must be >= 1")
+        if not isinstance(g["random_rate"], str) and not 0 <= float(g["random_rate"]) <= 1:
+            raise ValueError("hparams.guard.random_rate must be in [0, 1] or the path of a guard_summary.json")
     if comps["exemplar_replay"] and cfg["hparams"]["replay"]["per_stage"] < 1:
         raise ValueError("hparams.replay.per_stage must be >= 1 when exemplar_replay is on")
     if cfg["hparams"]["old_student_on"] not in ("external", "all"):

@@ -52,10 +52,47 @@ data-origin labels are needed.
 | 11 | `stochastic_restore` | Bernoulli restore of weights to the stage-start student, from stage 2 on (`hparams.restore.p` = 0.0001 per step; CoTTA's 0.01 erased learning over our thousands of steps) | DoSe / CoTTA |
 | 12 | `aug_pseudo_label` | CE on flip-averaged teacher pseudo-labels (DoSe Eq. 8–9) | DoSe |
 | 13 | `supervised_ce` | Ground-truth CE (turns CD into supervised DIL; off by default) | baseline |
+| 14 | `class_trust_kd` | KD from the teacher of every stage seen so far, weighted per pixel by its held-out IoU for the class it predicts | **new** |
+| 15 | `replay_guard` | Removes from the KD gradient the part that conflicts with the replay gradient, per block (see below) | A-GEM's rule, applied to distillation |
 
 Turning off components gives the baselines as presets in `scripts/run_ablations.py`:
 KL-only, self-distillation, SE2D, DoSe-style, and the full model. A
 leave-one-out sweep is one command (`scripts/run_ablations.py`).
+
+## Replay-guarded distillation (component 15)
+
+    g_KD = gradient of the current teacher's KD on the new dataset
+    g_R  = gradient of the replay loss on stored images of earlier datasets
+    a    = cos(g_KD, g_R)                    one value per block, every step
+    a >= 0:  keep g_KD
+    a <  0:  g_KD <- g_KD - (g_KD . g_R / |g_R|^2) g_R
+    update = g_KD (guarded) + g_R + g_pseudo-label
+
+* **Why replay judges.** Without labels, the pseudo-label CE and KD come from the same teacher.
+  Replay targets come from earlier teachers, so they are the more independent check.
+* **Blocks** (`scope: block`): layer2, layer3, layer4, decoder, classifier. That is every trainable
+  part of the default student (stem and layer1 are frozen).
+* **Stage 1** has nothing to replay, so the guard is idle there.
+* **What it promises.** The guarded KD gradient no longer points against this step's g_R. It says
+  nothing about old images outside the replay batch. The pseudo-label CE is not guarded unless
+  `guard_pseudo: true`, so the whole update can still conflict with replay.
+* **Noise.** g_R comes from `replay_batch` images. `ref_momentum: 0.9` judges against a running
+  average instead. `scripts/guard_check.py` measures how noisy g_R is.
+* **Cost.** Two extra backward passes per step with the pseudo-label CE on (KD, replay and the rest
+  each get their own); one if `guard_pseudo: true`. No extra forward pass.
+* **Reading the cosine.** Unrelated gradients have a cosine near 0 with a random sign, so a conflict
+  rate of 50% can be pure chance. `removed_frac` (share of |g_KD| removed) is the informative number.
+* **Prior work.** The projection is A-GEM (Chaudhry et al., ICLR 2019) with the KD gradient in
+  place of the new-task gradient. Novelty of that use still needs a proper literature check.
+
+Presets (`scripts/run_ablations.py`): `goated_lean`; `goated_lean_guard_measure` (trains like lean,
+only logs a); `goated_lean_guard`; `goated_lean_guard_drop` (drops all of g_KD on conflict);
+`goated_lean_guard_random` (same projection at random steps, at the rate `goated_lean_guard` had per
+stage and block, so it needs that run finished in the same sweep folder).
+
+Each run writes `guard_log.csv` and `guard_summary.json`; `scripts/guard_plots.py --run <run>` plots
+a over training. `scripts/guard_check.py --sweep <sweep>` measures conflicts on saved students
+without training.
 
 ## Statistics-aware prototype evolution (component 7)
 

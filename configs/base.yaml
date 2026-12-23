@@ -151,6 +151,7 @@ components:
   aug_pseudo_label: false       # 12 flip-averaged pseudo-label CE      (DoSe)
   supervised_ce: false          # 13 ground-truth CE (supervised DIL baseline)
   class_trust_kd: false         # 14 KD from every seen teacher, weighted by its held-out class IoU (new)
+  replay_guard: false           # 15 remove the part of the KD gradient that conflicts with replay (A-GEM rule on KD)
 
 hparams:
   weights: {teacher_kd: 1.0, old_student_kd: 1.0, echo: 1.0, replay: 1.0, bn_layer: 0.1, bn_domain: 0.1,
@@ -182,5 +183,13 @@ hparams:
     calib_batches: 50           # val batches per seen domain used to measure R (once per stage)
     per_domain: true            # R measured on the image's own domain (domain of each image is known)
     on_replay: true             # also distil the replayed images from all seen teachers
+  guard:                        # component 15 (goated/components/replay_guard.py)
+    when: conflict              # conflict: cos(g_KD, g_R) < 0 | random (control) | never (only log the cosine)
+    action: project             # project: remove the component along g_R | drop: remove all of g_KD
+    scope: block                # block: layer2, layer3, layer4, decoder, classifier separately | all
+    guard_pseudo: false         # true: guard the pseudo-label CE together with KD (same teacher)
+    ref_momentum: 0.0           # 0 = this step's g_R | e.g. 0.9 = running average (less noisy with 2 replay images)
+    random_rate: 0.5            # when=random: a share, or the guard_summary.json of a finished conflict run
+    log_every: 50               # guarded steps per row of guard_log.csv
 
 reporting: {num_predictions: 4}

@@ -29,7 +29,8 @@ eda: {enabled: true, max_images: 20, example_images: 2}
 models:
   teacher: {encoder: tiny, tiny_width: 16, width: 32, aspp_rates: [2, 4]}
   student: {encoder: tiny, tiny_width: 8, width: 16, aspp_rates: [2, 4]}
-teachers: {dir: runs/smoke/teachers, epochs: 6, lr: 0.05, warmup_steps: 0, eval_every: 3, batch_size: 4}
+teachers: {dir: runs/smoke/teachers, epochs: 6, lr: 0.05, warmup_steps: 0, eval_every: 3, batch_size: 4,
+           feature_cache: {enabled: false}}   # needs a DINOv2 teacher
 distill: {epochs: 8, lr: 0.003, warmup_steps: 0}
 hparams:
   buffer: {per_stage: 8, update_every: 2, replay_batch: 2}

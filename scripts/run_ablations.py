@@ -19,6 +19,8 @@ from goated.config import COMPONENTS, load_config  # noqa: E402
 
 OFF = {k: False for k in COMPONENTS}
 
+LEAN = {**OFF, "teacher_kd": True, "aug_pseudo_label": True, "exemplar_replay": True}
+
 PRESETS = {
     # --- baselines -------------------------------------------------------------------------
     "kl_only":          {**OFF, "teacher_kd": True},
@@ -34,6 +36,14 @@ PRESETS = {
     "goated_lean":       {**OFF, "teacher_kd": True, "aug_pseudo_label": True, "exemplar_replay": True},
     "goated_lean_trust": {**OFF, "teacher_kd": True, "aug_pseudo_label": True, "exemplar_replay": True,
                           "class_trust_kd": True},
+    # --- replay-guarded distillation: lean + one gradient rule (component 15) ------------------
+    # measure trains exactly like goated_lean and only logs cos(g_KD, g_R).
+    "goated_lean_guard_measure": {**LEAN, "replay_guard": True, "_guard": {"when": "never"}},
+    "goated_lean_guard":         {**LEAN, "replay_guard": True, "_guard": {"when": "conflict", "action": "project"}},
+    "goated_lean_guard_drop":    {**LEAN, "replay_guard": True, "_guard": {"when": "conflict", "action": "drop"}},
+    # control: same projection, at the rate of the finished goated_lean_guard run but at random steps
+    "goated_lean_guard_random":  {**LEAN, "replay_guard": True, "_guard": {"when": "random", "action": "project"},
+                                  "_rate_from": "goated_lean_guard"},
 }
 # Leave-one-out from the full model (dependencies switched off together).
 LOO = {
@@ -50,11 +60,16 @@ for name, comps in LOO.items():
     PRESETS[f"no_{name}"] = {c: False for c in comps}
 
 
-def overrides(preset):
+def overrides(preset, root=None):
     out = []
     for k, v in preset.items():
         if k == "_old_student_on":
             out.append(f"hparams.old_student_on={v}")
+        elif k == "_guard":
+            out += [f"hparams.guard.{g}={x}" for g, x in v.items()]
+        elif k == "_rate_from":
+            if root is not None:
+                out.append(f"hparams.guard.random_rate={(root / v / 'guard_summary.json').resolve().as_posix()}")
         else:
             out.append(f"components.{k}={str(v).lower()}")
     return out
@@ -77,8 +92,12 @@ def main():
         if (out_dir / "results.json").exists():
             print(f"[skip] {n}: results exist")
             continue
+        src = PRESETS[n].get("_rate_from")
+        if src and not (root / src / "results.json").exists():
+            print(f"[skip] {n}: needs the finished {src} run of this sweep (it copies its on-rate)")
+            continue
         cmd = [sys.executable, str(ROOT / "train.py"), "--config", a.config, *sum([["--set", s] for s in a.set], []),
-               "--set", f"output_dir={out_dir.as_posix()}", "--exact-output-dir", *sum([["--set", s] for s in overrides(PRESETS[n])], [])]
+               "--set", f"output_dir={out_dir.as_posix()}", "--exact-output-dir", *sum([["--set", s] for s in overrides(PRESETS[n], root)], [])]
         print(f"\n######## {n} ########\n" + " ".join(cmd))
         r = subprocess.run(cmd, cwd=ROOT)
         if r.returncode:
