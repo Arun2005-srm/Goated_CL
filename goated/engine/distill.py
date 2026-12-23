@@ -10,7 +10,7 @@ import torch
 from ..config import build_stages, teacher_domains
 from ..data.dataset import make_loader
 from ..models.segmenter import Segmenter, count_params
-from ..components.losses import multi_source_kd, pseudo_label_ce, supervised_ce
+from ..components.losses import class_trust_kd, multi_source_kd, pseudo_label_ce, supervised_ce
 from ..components.prototypes import BNStatRecorder, DomainPrototypeBank, TeacherRouter, layer_distance
 from ..components.memory import ExemplarBuffer, ReplayMemory, StochasticRestore, vog_scores, entropy_scores
 from .common import (Meter, amp_ctx, build_optimizer, make_scaler, postfix, progress, build_scheduler, combine_metrics, evaluate,
@@ -103,6 +103,46 @@ class GoatedDistiller:
         print(f"[router] calibrated on {src}: d={router.mu:.4f}±{router.sd:.4f}")
         return router
 
+    # ------------------------------------------------------------------ class trust (component 14)
+    @torch.no_grad()
+    def _trust_table(self, si, nets):
+        """R_k(c): held-out val IoU of every seen teacher for every class, pooled over the val splits
+        of all domains seen so far (labelled data of past and current domains only). Returns R / tau."""
+        th = self.hp["trust"]
+        doms = [d for d in self._seen_domains(si) if d in self.val_loaders]
+        if not doms:
+            raise ValueError("class_trust_kd needs labelled val splits of the seen domains to measure R")
+        names = [s["teacher"] for s in self.stages[: si + 1]]
+        classes = self.cfg["classes"]
+        # R[k, d, c]: per domain (row of every domain index; unseen domains keep the pooled row);
+        # a class absent from a domain's val falls back to the pooled value.
+        R = torch.zeros(len(nets), len(self.domains), self.C)
+        table, table_dom = {}, {}
+        for k, (n, net) in enumerate(zip(names, nets)):
+            per = {d: evaluate(net, self.val_loaders[d], self.cfg, self.device, th["calib_batches"], boundary=False,
+                               return_counts=True, desc=f"[trust] teacher {n} on {d} val") for d in doms}
+            iou = combine_metrics(list(per.values()), classes)["per_class_iou"]
+            seen = [v for v in iou.values() if v is not None]
+            mean = sum(seen) / len(seen) if seen else 0.0
+            pooled = torch.tensor([(iou[c] if iou[c] is not None else mean) / 100.0 for c in classes])
+            R[k] = pooled
+            table[n] = {c: iou[c] for c in classes}
+            table_dom[n] = {}
+            if th.get("per_domain", True):
+                for d, m in per.items():
+                    di = m["per_class_iou"]
+                    R[k, self.didx[d]] = torch.tensor([di[c] / 100.0 if di[c] is not None else float(pooled[j])
+                                                       for j, c in enumerate(classes)])
+                    table_dom[n][d] = di
+        rec = {"domains": doms, "tau": th["tau"], "calib_batches": th["calib_batches"],
+               "per_domain": th.get("per_domain", True), "class_iou_pooled": table, "class_iou_per_domain": table_dom}
+        write_json(self.out / f"class_trust_stage_{si + 1:02d}.json", rec)
+        self.guard.note_trust({"domains": doms, "teachers": names})
+        print(f"[trust] class IoU of teachers {names} on val of {doms}: mean "
+              + ", ".join(f"{n}={float(R[k, self.didx[doms[0]]].mean()) * 100:.1f}" for k, n in enumerate(names))
+              + f" (on {doms[0]})")
+        return (R / th["tau"]).to(self.device)
+
     # ------------------------------------------------------------------ one stage
     def run_stage(self, si, stage):
         cfg, c, h, dev = self.cfg, self.comp, self.hp, self.device
@@ -119,6 +159,14 @@ class GoatedDistiller:
             teacher = None
             self.guard.begin_without_teacher(si, stage)
         self.guard.note_labels(c["supervised_ce"])
+        # Component 14: the frozen teachers of every earlier stage (never a later one) join T_t.
+        past, trust = [], None
+        if c["class_trust_kd"] and si > 0:
+            past = [self.guard.load_past(j, dev) for j in range(si)]
+            trust = self._trust_table(si, [*past, teacher])
+        trust_names = [s["teacher"] for s in self.stages[: si + 1]]
+        trust_log = torch.zeros(len(trust_names))
+        trust_n = 0
         rows = [r for d in stage["distill_on"] for r in self.splits[d]["train"]]
         loader = make_loader(cfg, rows, "distill", shuffle=True, drop_last=True)
         params = [p for p in self.student.parameters() if p.requires_grad]
@@ -183,6 +231,11 @@ class GoatedDistiller:
                             if c["aug_pseudo_label"]:
                                 t_flip = torch.softmax(teacher(x.flip(-1)).float(), 1).flip(-1)
                                 t_aug = 0.5 * (t_p1 + t_flip)
+                        tp_cur = tp_mem = None
+                        if trust is not None:
+                            tp_cur = [torch.softmax(net(x).float(), 1) for net in past] + [t_p1]
+                            if mem is not None and h["trust"]["on_replay"]:
+                                tp_mem = [torch.softmax(net(x_all[R0:]).float(), 1) for net in [*past, teacher]]
                         o_p1 = None
                         if old_on and (c["old_student_kd"] or o_rec is not None):
                             if o_rec is not None:
@@ -210,8 +263,13 @@ class GoatedDistiller:
                     for d in dom.unique().tolist():
                         route_log.setdefault(self.domains[d], []).append(float(r_ext[dom == d].mean()))
                 sources = []
-                if c["teacher_kd"]:
+                if c["teacher_kd"] and trust is None:
                     sources.append((t_p1, W["teacher_kd"]))
+                if trust is not None:
+                    l_tr, w_tr = class_trust_kd(s_cur, tp_cur, trust[:, dom], self.T)
+                    losses["kd_trust"] = W["teacher_kd"] * l_tr
+                    trust_log += w_tr.cpu()
+                    trust_n += 1
                 if old_on and c["old_student_kd"]:
                     sources.append((o_p1[:B], W["old_student_kd"] * r_ext.view(-1, 1, 1, 1)))
                 if sources:
@@ -269,6 +327,8 @@ class GoatedDistiller:
                 # ---- plain exemplar replay (real past images, hard targets) ----------------
                 if mem is not None:
                     losses["replay_ce"] = W["replay_ce"] * supervised_ce(s_logits[R0:], mem["target"], self.ign)
+                    if tp_mem is not None:
+                        losses["kd_replay_trust"] = W["replay"] * class_trust_kd(s_logits[R0:], tp_mem, trust[:, dom_all[R0:]], self.T)[0]
                     if not c["supervised_ce"]:
                         self.guard.note_echo(sorted({self.domains[d] for d in mem["domain"].tolist()}))
 
@@ -325,6 +385,9 @@ class GoatedDistiller:
             extra = {"loss terms": " ".join(f"{k}={v / n:.4f}" for k, v in agg.items() if k != "total"), **extra}
             if route_log:
                 extra["router external score"] = ", ".join(f"{d}={sum(v) / len(v):.3f}" for d, v in route_log.items())
+            if trust_n:
+                extra["teacher trust (mean w)"] = ", ".join(f"{n}={float(v) / trust_n:.3f}"
+                                                            for n, v in zip(trust_names, trust_log))
             if self.memory is not None:
                 extra["replay memory"] = f"{len(self.memory)} images over {len(self.memory.buckets)} stage(s)"
             if self.buffer is not None:
@@ -340,11 +403,13 @@ class GoatedDistiller:
         diag = {"stage": stage["name"],
                 "routing_mean_external_score": {d: sum(v) / len(v) for d, v in route_log.items()} if route_log else None,
                 "router_calibrated_on": router.calibrated_on if router else None,
+                "class_trust_mean_weight": dict(zip(trust_names, (trust_log / trust_n).tolist())) if trust_n else None,
                 "prototype_bank": self.bank.summary() if self.bank else None,
                 "buffer": self.buffer.summary() if self.buffer else None,
                 "replay_memory": self.memory.summary() if self.memory else None}
         print(f"[stage {stage['name']}] diagnostics: {diag}")
-        del teacher, router
+        del teacher, router, past, trust
+        tp_cur = tp_mem = None
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         return diag

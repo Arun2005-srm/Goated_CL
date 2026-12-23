@@ -260,3 +260,31 @@ def test_gpu_refuses_when_all_busy(gpu_env, monkeypatch):
 def test_gpu_id_validated():
     with pytest.raises(ValueError):
         validate(cfg("gpu.id=-1"))
+
+
+def test_class_trust_kd_single_teacher_is_plain_kd():
+    from goated.components.losses import class_trust_kd
+    torch.manual_seed(0)
+    s = torch.randn(2, 4, 8, 8)
+    p = torch.softmax(torch.randn(2, 4, 8, 8), 1)
+    loss, w = class_trust_kd(s, [p], torch.rand(1, 4), 2.0)
+    assert torch.isclose(loss, kd_loss(s, soften(p, 2.0), 2.0), atol=1e-5) and torch.allclose(w, torch.ones(1))
+
+
+def test_class_trust_kd_follows_class_iou():
+    from goated.components.losses import class_trust_kd
+    p_a = torch.zeros(1, 2, 1, 1); p_a[:, 0] = 1     # teacher a predicts class 0
+    p_b = torch.zeros(1, 2, 1, 1); p_b[:, 1] = 1     # teacher b predicts class 1
+    R = torch.tensor([[0.9, 0.1], [0.9, 0.2]]) / 0.05  # a is trusted for class 0, b only weakly for class 1
+    _, w = class_trust_kd(torch.zeros(1, 2, 1, 1), [p_a, p_b], R, 1.0)
+    assert w[0] > 0.99
+
+
+@pytest.mark.parametrize("sets", [
+    ["components.class_trust_kd=true", "components.teacher_kd=false", "components.aug_pseudo_label=true"],
+    ["components.class_trust_kd=true", "components.teacher_echo=false", "protocol.strict_teacher_access=true",
+     "components.exemplar_replay=false"],
+])
+def test_class_trust_invalid(sets):
+    with pytest.raises(ValueError):
+        validate(cfg(*sets))

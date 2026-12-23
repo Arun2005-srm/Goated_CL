@@ -8,7 +8,7 @@ COMPONENTS = (
     "teacher_kd", "old_student_kd", "exemplar_buffer", "teacher_echo",
     "bn_layer_distill", "bn_domain_prototypes", "stats_aware_prototypes",
     "auto_domain_routing", "entropy_gated_fusion", "exemplar_replay",
-    "stochastic_restore", "aug_pseudo_label", "supervised_ce",
+    "stochastic_restore", "aug_pseudo_label", "supervised_ce", "class_trust_kd",
 )
 
 
@@ -107,6 +107,11 @@ def validate(cfg):
     if cfg["protocol"].get("strict_teacher_access") and comps["exemplar_replay"] and not comps["supervised_ce"]:
         raise ValueError("protocol.strict_teacher_access forbids exemplar_replay without supervised_ce "
                          "(its targets are stored pseudo-labels of past teachers)")
+    if comps["class_trust_kd"] and not comps["teacher_kd"]:
+        raise ValueError("class_trust_kd weights the teachers' KD terms: enable teacher_kd")
+    if comps["class_trust_kd"] and cfg["protocol"].get("strict_teacher_access"):
+        raise ValueError("protocol.strict_teacher_access allows only the current teacher; class_trust_kd queries "
+                         "the frozen teachers of every stage seen so far")
     if comps["exemplar_replay"] and cfg["hparams"]["replay"]["per_stage"] < 1:
         raise ValueError("hparams.replay.per_stage must be >= 1 when exemplar_replay is on")
     if cfg["hparams"]["old_student_on"] not in ("external", "all"):

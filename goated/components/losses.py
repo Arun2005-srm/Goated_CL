@@ -63,6 +63,28 @@ def multi_source_kd(student_logits, sources, T, use_fusion, tau):
     return total
 
 
+def class_trust_kd(student_logits, teacher_p1s, R, T):
+    """Component 14. teacher_p1s: K tensors [B,C,h,w] (T=1). R: trust table already divided by tau,
+    [K,C] (one table) or [K,B,C] (one row per image, e.g. measured on the image's own domain).
+    Each teacher k is trusted at pixel p by its trust for the class it predicts there:
+        w_k(p) = softmax_k R_k(argmax_c p_k(c))
+        L = T^2 * mean_p sum_k w_k(p) KL(p_k^T || q_S^T)
+    Returns (loss, mean weight of each teacher [K])."""
+    size = student_logits.shape[-2:]
+    logq = F.log_softmax(student_logits.float() / T, dim=1)
+    kls, scores = [], []
+    for k, p1 in enumerate(teacher_p1s):
+        p1 = match_size(p1, size)
+        pt = soften(p1, T)
+        kls.append((pt * (torch.log(pt.clamp_min(1e-8)) - logq)).sum(1))
+        pred = p1.argmax(1)
+        Rk = R[k] if R.dim() == 3 else R[k].expand(pred.shape[0], -1)
+        scores.append(Rk.gather(1, pred.flatten(1)).view_as(pred))
+    w = torch.softmax(torch.stack(scores, 1), 1)                       # [B,K,h,w]
+    loss = (w * torch.stack(kls, 1)).sum(1).mean() * T * T
+    return loss, w.mean((0, 2, 3)).detach()
+
+
 def pseudo_label_ce(student_logits, teacher_p1, threshold, ignore):
     """DoSe Eq. 8-9: CE on (flip-averaged) teacher argmax, pixels below confidence ignored."""
     p = match_size(teacher_p1, student_logits.shape[-2:])

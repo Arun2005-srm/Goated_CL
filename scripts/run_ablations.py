@@ -30,6 +30,10 @@ PRESETS = {
     "finetune_supervised": {**OFF, "supervised_ce": True},
     # --- full model --------------------------------------------------------------------------
     "goated_full": {},
+    # --- lean model: only the parts the leave-one-out sweep supports -------------------------
+    "goated_lean":       {**OFF, "teacher_kd": True, "aug_pseudo_label": True, "exemplar_replay": True},
+    "goated_lean_trust": {**OFF, "teacher_kd": True, "aug_pseudo_label": True, "exemplar_replay": True,
+                          "class_trust_kd": True},
 }
 # Leave-one-out from the full model (dependencies switched off together).
 LOO = {

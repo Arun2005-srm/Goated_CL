@@ -150,6 +150,7 @@ components:
   stochastic_restore: false     # 11 Bernoulli weight restore           (DoSe/CoTTA)
   aug_pseudo_label: false       # 12 flip-averaged pseudo-label CE      (DoSe)
   supervised_ce: false          # 13 ground-truth CE (supervised DIL baseline)
+  class_trust_kd: false         # 14 KD from every seen teacher, weighted by its held-out class IoU (new)
 
 hparams:
   weights: {teacher_kd: 1.0, old_student_kd: 1.0, echo: 1.0, replay: 1.0, bn_layer: 0.1, bn_domain: 0.1,
@@ -176,5 +177,10 @@ hparams:
   restore: {p: 0.0001, first_stage: false}  # per-step reset prob.; CoTTA's 0.01 is for short test-time
                                             # adaptation and erases learning over thousands of steps
   aug_pseudo: {threshold: 0.7}
+  trust:                        # component 14: w_k(c) = softmax_k(R_k(c) / tau), R = held-out val IoU
+    tau: 0.05                   # R is in [0, 1]; 0.05 makes a 5-point IoU gap a factor e between teachers
+    calib_batches: 50           # val batches per seen domain used to measure R (once per stage)
+    per_domain: true            # R measured on the image's own domain (domain of each image is known)
+    on_replay: true             # also distil the replayed images from all seen teachers
 
 reporting: {num_predictions: 4}

@@ -51,13 +51,40 @@ class TeacherAccessGuard:
             if p.requires_grad:
                 raise TeacherAccessError("teacher parameters must be frozen")
         self._ref, self._stage = weakref.ref(teacher), stage["name"]
+        self._past = []
         self._cur = {"stage": stage["name"], "index": si + 1, "teacher_loaded": allowed,
                      "other_teachers_loaded": [], "gt_labels_in_loss": False,
                      "past_teacher_echo_batches": {}, "router_calibration": None, "teacher_released": None}
         return teacher
 
+    def load_past(self, sj, device):
+        """Frozen teacher of an earlier stage sj (class_trust_kd). Never a future one; refused in
+        strict mode; logged in other_teachers_loaded and released with the current teacher."""
+        if self.strict:
+            raise TeacherAccessError("strict_teacher_access: only the current teacher may be loaded")
+        if self._cur is None or sj >= self._cur["index"] - 1:
+            raise TeacherAccessError(f"load_past({sj}) may only load teachers of earlier stages")
+        name = self.stages[sj]["teacher"]
+        teacher = load_teacher(self.cfg, name, device)
+        for p in teacher.parameters():
+            if p.requires_grad:
+                raise TeacherAccessError("teacher parameters must be frozen")
+        self._past.append((name, weakref.ref(teacher)))
+        self._cur["other_teachers_loaded"].append(name)
+        return teacher
+
+    def note_trust(self, table):
+        self._cur["class_trust"] = table
+
     def release(self):
         """Call after the caller has dropped every reference it owns (`del teacher`, routers, ...)."""
+        past = getattr(self, "_past", [])
+        if past:
+            gc.collect()
+            alive = [n for n, r in past if r() is not None]
+            self._past = []
+            if alive:
+                raise TeacherAccessError(f"past teachers {alive} are still referenced after their stage")
         if self._ref is None:
             if getattr(self, "_cur", None) is not None:
                 self._cur["teacher_released"] = "not loaded"
@@ -98,6 +125,7 @@ class TeacherAccessGuard:
     def write(self):
         a = self.audit
         a["summary"] = {
+            "past_teachers_queried": sorted({n for s in a["stages"] for n in s["other_teachers_loaded"]}),
             "only_current_teacher_each_stage": all(s["teacher_loaded"] in (None, self.stages[s["index"] - 1]["teacher"])
                                                    and not s["other_teachers_loaded"] for s in a["stages"]),
             "all_teachers_released": all(s["teacher_released"] in (True, "not loaded") for s in a["stages"]),
