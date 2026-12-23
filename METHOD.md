@@ -94,6 +94,14 @@ Each run writes `guard_log.csv` and `guard_summary.json`; `scripts/guard_plots.p
 a over training. `scripts/guard_check.py --sweep <sweep>` measures conflicts on saved students
 without training.
 
+## Running the main experiments (`scripts/queue_runs.py`)
+
+`list` prints every command, `start` launches the queue detached from the terminal, `status` shows it.
+Order: a rehearsal of the whole chain on a few real images; one training per method; the figures and
+an output check (`scripts/check_outputs.py`) per method; then the comparison, `kl_analysis.py` and
+`kl_pairs.py` (KL between every ordered pair of teachers and students). A crashed training continues
+from its last finished stage, but with new random crops, so it is not bit-identical to an unbroken run.
+
 ## Statistics-aware prototype evolution (component 7)
 
 For every tracked BN layer and channel we observe per-image statistics

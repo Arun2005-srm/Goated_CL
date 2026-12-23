@@ -43,6 +43,7 @@ class GoatedDistiller:
         self.memory = ReplayMemory(h["replay"]["per_stage"], cfg["seed"]) if c["exemplar_replay"] else None
         self.replay_guard = ReplayGuard(self.student, h["guard"], cfg["seed"]) if c["replay_guard"] else None
         self.R, self.history, self.start_stage = [], [], 0
+        self.diags = []
         self.guard = TeacherAccessGuard(cfg, self.stages, self.out)
         total, trainable = count_params(self.student)
         write_json(self.out / "model_components.json", {
@@ -60,7 +61,10 @@ class GoatedDistiller:
                     "buffer": self.buffer.state_dict() if self.buffer else None,
                     "memory": self.memory.state_dict() if self.memory else None,
                     "replay_guard": self.replay_guard.state_dict() if self.replay_guard else None,
-                    "R": self.R, "history": self.history, "components": self.comp}, self.out / "last.pt")
+                    "best_val": self.best_val, "learned_val": self.learned_val, "per_class_rows": self.per_class_rows,
+                    "diags": self.diags, "audit": self.guard.audit["stages"],
+                    "R": self.R, "history": self.history, "components": self.comp}, self.out / "last.pt.tmp")
+        (self.out / "last.pt.tmp").replace(self.out / "last.pt")   # never leaves a half-written checkpoint
 
     def resume(self, path):
         ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -76,6 +80,9 @@ class GoatedDistiller:
                          (self.replay_guard, "replay_guard")):
             if obj is not None and ck.get(key) is not None:
                 obj.load_state_dict(ck[key])
+        self.best_val, self.learned_val = ck.get("best_val", {}), ck.get("learned_val", {})
+        self.per_class_rows, self.diags = ck.get("per_class_rows", []), ck.get("diags", [])
+        self.guard.audit["stages"] = ck.get("audit", [])
         self.R, self.history, self.start_stage = ck["R"], ck["history"], ck["stage"] + 1
         print(f"[resume] continuing at stage {self.start_stage + 1}/{len(self.stages)}")
 
@@ -506,10 +513,9 @@ class GoatedDistiller:
 
     # ------------------------------------------------------------------ full sequence
     def run(self):
-        diags = []
         for si in range(self.start_stage, len(self.stages)):
             stage = self.stages[si]
-            diags.append(self.run_stage(si, stage))
+            self.diags.append(self.run_stage(si, stage))
             self.guard.release()  # raises if T_t is still reachable after its stage
             self.old = deepcopy(self.student)
             self._freeze(self.old)
@@ -521,7 +527,9 @@ class GoatedDistiller:
                   + " | bIoU " + ", ".join(f"{d}={m.get('biou', float('nan')):.2f}" for d, m in row.items()))
             torch.save(self.student.state_dict(), self.out / f"student_stage_{si + 1:02d}.pt")
             self.save(si)
-        write_json(self.out / "diagnostics.json", diags)
+        write_json(self.out / "diagnostics.json", self.diags)
+        if self.device.type == "cuda":
+            print(f"[gpu] peak memory reserved by this run: {torch.cuda.max_memory_reserved() / 2 ** 30:.1f} GB")
         print(f"[teacher access audit] {self.guard.write()}")
         if self.per_class_rows:
             import csv

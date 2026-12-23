@@ -31,7 +31,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from goated.config import build_stages, teacher_domains  # noqa: E402
+from goated.config import build_stages, eval_domains, method_label, method_order, teacher_domains  # noqa: E402
 from goated.data.dataset import make_loader, maybe_cache  # noqa: E402
 from goated.data.discovery import discover_all  # noqa: E402
 from goated.data.eda import colorize  # noqa: E402
@@ -47,8 +47,6 @@ import matplotlib.pyplot as plt  # noqa: E402
 PAL = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 plt.rcParams.update({"figure.dpi": 110, "axes.spines.top": False, "axes.spines.right": False,
                      "axes.grid": True, "grid.color": "#e6e6e6", "savefig.bbox": "tight"})
-LABEL = {"goated_full": "GOATED", "dose_style": "DoSe", "se2d": "SE2D", "finetune_supervised": "Fine-tune",
-         "kl_only": "KL only", "self_distillation": "Self-distillation"}
 
 
 def save(fig, out, name, formats):
@@ -81,13 +79,13 @@ def main():
     a = p.parse_args()
 
     sw = Path(a.sweep)
-    order = ["goated_full", "dose_style", "se2d", "finetune_supervised", "kl_only", "self_distillation"]
-    found = sorted([d.name for d in sw.iterdir() if (d / "student_stage_01.pt").exists()],
-                   key=lambda n: (order.index(n) if n in order else 99, n))
+    found = method_order(d.name for d in sw.iterdir() if (d / "student_stage_01.pt").exists())
     methods = a.methods or found
+    if len(methods) > len(PAL):
+        raise SystemExit(f"{len(methods)} methods: compare at most {len(PAL)} at once with --methods")
     cfg = yaml.safe_load((sw / methods[0] / "resolved_config.yaml").read_text())
     stages = [s["name"] for s in build_stages(cfg)]
-    doms = cfg["protocol"].get("eval_on") or list(cfg["domains"])
+    doms = eval_domains(cfg)
     C, ign = len(cfg["classes"]), cfg["ignore_index"]
     Td = float(cfg["distill"].get("temperature", 2.0))
     device = get_device(cfg)
@@ -164,7 +162,7 @@ def main():
 
     own = lambda m, st, d: next((r["kl_T1"] for r in rows if r["method"] == m and r["stage"] == st
                                  and r["domain"] == d and r["own_teacher"]), np.nan)
-    lab = lambda m: LABEL.get(m, m)
+    lab = method_label
 
     # K1 heatmaps
     vmax = max(r["kl_T1"] for r in rows if r["own_teacher"])
@@ -177,7 +175,7 @@ def main():
                 if np.isfinite(M[i, j]):
                     ax.text(j, i, f"{M[i, j]:.3f}", ha="center", va="center", fontsize=8,
                             color="white" if M[i, j] > 0.55 * vmax else "#191919")
-        ax.set_xticks(range(len(doms)), doms); ax.set_yticks(range(len(stages)), [f"after {s}" for s in stages])
+        ax.set_xticks(range(len(doms)), doms, rotation=30, ha="right"); ax.set_yticks(range(len(stages)), [f"after {s}" for s in stages])
         ax.set_xlabel("test domain (vs its own teacher)"); ax.grid(False)
         ax.set_title(f"{lab(m)}: KL(teacher || student), T=1  (lower = closer to teacher)")
         fig.colorbar(im, ax=ax, label="mean KL per pixel")
@@ -253,7 +251,7 @@ def main():
 
     # K7 final student vs every teacher
     tl = list(teachers)
-    fig, axes = plt.subplots(1, len(methods), figsize=(3.6 * len(methods), 3.4))
+    fig, axes = plt.subplots(1, len(methods), figsize=(3.8 * len(methods), 4), sharey=True, layout="constrained")
     for ax, m in zip(np.atleast_1d(axes), methods):
         M = np.array([[next((r["kl_T1"] for r in rows if r["method"] == m and r["stage"] == stages[-1]
                              and r["domain"] == d and r["teacher"] == t), np.nan) for d in doms] for t in tl])
@@ -262,9 +260,9 @@ def main():
             for j in range(len(doms)):
                 ax.text(j, i, f"{M[i, j]:.2f}", ha="center", va="center", fontsize=7,
                         color="white" if M[i, j] > 0.55 * np.nanmax(M) else "#191919")
-        ax.set_xticks(range(len(doms)), doms, rotation=30); ax.set_yticks(range(len(tl)), [f"T:{t}" for t in tl])
+        ax.set_xticks(range(len(doms)), doms, rotation=40, ha="right"); ax.set_yticks(range(len(tl)), [f"T:{t}" for t in tl])
         ax.set_title(lab(m))
-    fig.suptitle("Final student vs every teacher, on every test domain: KL(teacher || student)", y=1.04)
+    fig.suptitle("Final student vs every teacher, on every test domain: KL(teacher || student)")
     save(fig, out, "K7_kl_student_vs_all_teachers", a.formats)
     print(f"[kl] done: {out}")
 

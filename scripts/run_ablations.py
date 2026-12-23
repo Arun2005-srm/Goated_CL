@@ -87,6 +87,7 @@ def main():
     root = Path(a.into) if a.into else         Path(base["output_dir"]).parent / f"ablations_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     print(f"[ablations] output folder: {root.as_posix()}")
     names = a.only or list(PRESETS)
+    failed = []
     for n in names:
         out_dir = root / n
         if (out_dir / "results.json").exists():
@@ -96,12 +97,16 @@ def main():
         if src and not (root / src / "results.json").exists():
             print(f"[skip] {n}: needs the finished {src} run of this sweep (it copies its on-rate)")
             continue
-        cmd = [sys.executable, str(ROOT / "train.py"), "--config", a.config, *sum([["--set", s] for s in a.set], []),
-               "--set", f"output_dir={out_dir.as_posix()}", "--exact-output-dir", *sum([["--set", s] for s in overrides(PRESETS[n], root)], [])]
+        # A run that stopped after a finished stage continues from its last.pt.
+        last = out_dir / "last.pt"
+        resume = ["--resume", str(last)] if last.exists() else []
+        cmd = [sys.executable, "-u", str(ROOT / "train.py"), "--config", a.config, *sum([["--set", s] for s in a.set], []),
+               "--set", f"output_dir={out_dir.as_posix()}", "--exact-output-dir", *sum([["--set", s] for s in overrides(PRESETS[n], root)], []), *resume]
         print(f"\n######## {n} ########\n" + " ".join(cmd))
         r = subprocess.run(cmd, cwd=ROOT)
         if r.returncode:
             print(f"[fail] {n} exited with {r.returncode}")
+            failed.append(n)
     rows = []
     for n in names:
         f = root / n / "results.json"
@@ -117,6 +122,8 @@ def main():
             lines.append(f"| {n} | " + " | ".join(fmt(per[d]) for d in doms) + f" | {fmt(avg)} | {fmt(fg)} | {fmt(bwt)} |")
         (root / "ablation_table.md").write_text("\n".join(lines) + "\n")
         print("\n".join(lines))
+    if failed:
+        raise SystemExit(f"failed: {failed}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 from pathlib import Path
 import yaml
 
-from .config import build_stages, dump
+from .config import build_stages, dump, eval_domains
 from .data.discovery import discover_all, save_manifests
 from .data.dataset import make_loader, maybe_cache
 from .engine.common import configure_runtime, get_device, seed_all
@@ -10,7 +10,7 @@ from .engine.common import configure_runtime, get_device, seed_all
 
 def eval_loaders(cfg, splits, split=None):
     split = split or cfg["data"].get("eval_split", "test")
-    doms = cfg["protocol"].get("eval_on") or list(cfg["domains"])
+    doms = eval_domains(cfg)
     out = {}
     for d in doms:
         rows = [r for r in splits[d].get(split, []) if r.mask]

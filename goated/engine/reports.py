@@ -45,7 +45,8 @@ def _plots(out, R, domains, history):
     im = ax.imshow(A, cmap="viridis", vmin=0, vmax=max(1, np.nanmax(A)))
     for i in range(A.shape[0]):
         for j in range(A.shape[1]):
-            ax.text(j, i, f"{A[i, j]:.1f}", ha="center", va="center", color="w", fontsize=9)
+            ax.text(j, i, f"{A[i, j]:.1f}", ha="center", va="center", fontsize=9,
+                    color="w" if A[i, j] < 0.7 * np.nanmax(A) else "k")
     ax.set_xticks(range(len(domains))); ax.set_xticklabels(domains)
     ax.set_yticks(range(len(names))); ax.set_yticklabels([f"after {n}" for n in names])
     ax.set_title("mIoU matrix R[stage, domain]"); fig.colorbar(im)

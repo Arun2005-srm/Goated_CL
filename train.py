@@ -40,7 +40,7 @@ def main():
     a = p.parse_args()
     cfg = validate(load_config(a.config, a.set))
     lock = None
-    if a.exact_output_dir and not a.resume:
+    if a.exact_output_dir:
         # Two sweep processes may reach the same experiment folder: the first one owns it.
         out = Path(cfg["output_dir"])
         if (out / "results.json").exists():

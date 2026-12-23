@@ -12,6 +12,7 @@ Reads <sweep>/<experiment>/results.json and writes <sweep>/figures/:
 """
 import argparse
 import csv
+import itertools
 import json
 from pathlib import Path
 
@@ -31,7 +32,15 @@ def load(sweep):
 
 
 def colors(names):
-    return ["#d62728" if n == FULL else "#1f77b4" if n.startswith("no_") else "#7f7f7f" for n in names]
+    return ["#d62728" if n == FULL else "#2ca02c" if n.startswith("goated_lean") else "#1f77b4" if n.startswith("no_")
+            else "#7f7f7f" for n in names]
+
+
+def stage_order(run):
+    """Domains in the order the student learned them (results.json may list them in config order)."""
+    learned, st = run.get("first_learned_stage") or {}, [r["stage"] for r in run.get("R") or []]
+    doms = list(run["final_miou"])
+    return sorted(doms, key=lambda d: st.index(learned[d]) if learned.get(d) in st else len(st))
 
 
 def save(fig, out, name):
@@ -50,7 +59,7 @@ def main():
     out = Path(a.sweep) / "figures"
     out.mkdir(parents=True, exist_ok=True)
     names = sorted(runs, key=lambda n: -runs[n]["final_avg_miou"])
-    doms = list(runs[names[0]]["final_miou"])
+    doms = stage_order(runs[names[0]])
     val = lambda n, k: runs[n].get(k) if runs[n].get(k) is not None else np.nan
 
     # avg mIoU
@@ -60,7 +69,7 @@ def main():
     for i, v in enumerate(y[::-1]):
         ax.text(v + 0.2, i, f"{v:.2f}", va="center", fontsize=8)
     ax.set_xlabel("final average mIoU over all domains (%)")
-    ax.set_title("Full model (red) vs leave-one-out (blue) vs baselines (grey)")
+    ax.set_title("Full GOATED (red), lean GOATED (green), leave-one-out (blue), baselines (grey)")
     ax.set_xlim(0, max(y) * 1.12)
     save(fig, out, "compare_avg_miou.png")
 
@@ -83,8 +92,8 @@ def main():
     ax.set_xticks(x)
     ax.set_xticklabels(names, rotation=45, ha="right")
     ax.set_ylabel("final mIoU (%)")
-    ax.legend(ncol=len(doms), fontsize=8)
-    ax.set_title("Final mIoU per domain after the last stage")
+    ax.legend(ncol=len(doms), fontsize=8, loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False)
+    ax.set_title("Final mIoU per domain after the last stage", pad=26)
     save(fig, out, "compare_per_domain.png")
 
     # heatmap
@@ -104,12 +113,14 @@ def main():
 
     # seen-domain average after each stage (from the R matrix)
     fig, ax = plt.subplots(figsize=(8, 5))
+    others = itertools.cycle([c for c in plt.get_cmap("tab10").colors if c != plt.get_cmap("tab10").colors[3]])  # red = full model
     for n in names:
         R = runs[n].get("R") or []
         stages = [r["stage"] for r in R]
-        seen = [np.mean([r[d] for d in doms[: k + 1] if d in r]) for k, r in enumerate(R)]
+        learned = runs[n].get("first_learned_stage") or {}
+        seen = [np.mean([r[d] for d in doms if d in r and learned.get(d) in stages[: k + 1]]) for k, r in enumerate(R)]
         if seen:
-            ax.plot(stages, seen, marker="o", lw=2.5 if n == FULL else 1, color="#d62728" if n == FULL else None,
+            ax.plot(stages, seen, marker="o", lw=2.5 if n == FULL else 1, color="#d62728" if n == FULL else next(others),
                     label=n, alpha=1 if n == FULL else 0.7)
     ax.set_ylabel("average test mIoU on domains seen so far (%)")
     ax.set_title("Accuracy on seen domains after every stage")

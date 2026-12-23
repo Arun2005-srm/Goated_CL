@@ -74,6 +74,28 @@ def teacher_domains(cfg, teacher):
     return list(dict.fromkeys(spec.get("train_on", shared + [teacher])))
 
 
+def eval_domains(cfg):
+    """Evaluated domains in the order the student meets them, so R matrices read along the diagonal."""
+    doms = cfg["protocol"].get("eval_on") or list(cfg["domains"])
+    met = [d for s in build_stages(cfg) for d in [*teacher_domains(cfg, s["teacher"]), *s["distill_on"]]]
+    return sorted(doms, key=lambda d: met.index(d) if d in met else len(met))
+
+
+METHODS = {"goated_lean_guard": "Lean + guard", "goated_lean_guard_measure": "Lean GOATED", "goated_lean": "Lean GOATED (no log)",
+           "goated_lean_guard_drop": "Lean + KD drop", "goated_lean_guard_random": "Lean + random guard",
+           "goated_lean_trust": "Lean + trust", "goated_full": "GOATED", "dose_style": "DoSe", "se2d": "SE2D",
+           "finetune_supervised": "Fine-tune (labels)", "kl_only": "KL only", "self_distillation": "Self-distillation"}
+
+
+def method_label(name):
+    return METHODS.get(name, name)
+
+
+def method_order(names):
+    order = list(METHODS)
+    return sorted(names, key=lambda n: (order.index(n) if n in order else len(order), n))
+
+
 def validate(cfg):
     c = len(cfg["classes"])
     if c < 2:

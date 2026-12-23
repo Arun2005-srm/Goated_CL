@@ -27,7 +27,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from goated.config import build_stages, teacher_domains  # noqa: E402
+from goated.config import build_stages, eval_domains, teacher_domains  # noqa: E402
 from goated.data.dataset import make_loader, maybe_cache  # noqa: E402
 from goated.data.discovery import discover_all  # noqa: E402
 from goated.data.eda import colorize  # noqa: E402
@@ -169,7 +169,7 @@ def student_curves(sv, cfg, run):
     x = np.arange(1, len(hist) + 1)
     st = [h["stage"] for h in hist]
     col = lambda k: np.array([num(h.get(k)) for h in hist])
-    domains = list(cfg["domains"])
+    domains = eval_domains(cfg)
     dc = dom_color(domains)
 
     def panel(ax, title, series, log=False, ylabel=None):
@@ -244,18 +244,18 @@ def cl_summary(sv, cfg, run):
     if not rp.exists():
         return
     res = json.loads(rp.read_text())
-    R, domains = res["R"], [d for d in cfg["domains"] if d in res["R"][0]]
+    R, domains = res["R"], [d for d in eval_domains(cfg) if d in res["R"][0]]
     teachers = json.loads(tp.read_text()) if tp.exists() else {}
     rows = [(f"student after {r['stage']}", [r[d] for d in domains]) for r in R]
     rows += [(f"teacher {n}", [v["test_miou"].get(d, np.nan) for d in domains]) for n, v in teachers.items()]
     A = np.array([v for _, v in rows], float)
     fig, ax = plt.subplots(figsize=(1.3 * len(domains) + 4, 0.5 * len(rows) + 1.5))
-    im = ax.imshow(A, cmap="viridis", vmin=0, vmax=100)
+    im = ax.imshow(A, cmap="viridis", vmin=0, vmax=100, aspect="auto")
     for i in range(A.shape[0]):
         for j in range(A.shape[1]):
             ax.text(j, i, f"{A[i, j]:.1f}", ha="center", va="center", color="w" if A[i, j] < 60 else "k", fontsize=8)
     ax.axhline(len(R) - 0.5, color="w", lw=2)
-    ax.set_xticks(range(len(domains)), domains)
+    ax.set_xticks(range(len(domains)), domains, rotation=30, ha="right")
     ax.set_yticks(range(len(rows)), [n for n, _ in rows])
     ax.grid(False)
     ax.set_title("Test mIoU: student after each stage, and each teacher")
@@ -515,7 +515,7 @@ def inference_figures(sv, cfg, stats, agree, gallery, names, domains, args):
             ax.set_title(f"Class-level forgetting on {d}")
             sv.fig(fig, f"D3_class_forgetting_{d}")
     # final student vs domain teacher per class, every domain in one figure
-    fig, axes = plt.subplots(len(domains), 1, figsize=(12, 2.6 * len(domains)), squeeze=False)
+    fig, axes = plt.subplots(len(domains), 1, figsize=(12, 3.3 * len(domains)), squeeze=False, layout="constrained")
     for ax, d in zip(axes[:, 0], domains):
         t = own_teacher(cfg, d, names)
         xs, w = np.arange(C), 0.4
@@ -553,7 +553,7 @@ def inference_figures(sv, cfg, stats, agree, gallery, names, domains, args):
         ax.set_title(f"{final} uncertainty on {d}")
         ax.legend()
     sv.fig(fig, "E2_entropy_correct_vs_wrong")
-    fig, axes = plt.subplots(1, len(domains), figsize=(4.6 * len(domains), 4.2), squeeze=False)
+    fig, axes = plt.subplots(1, len(domains), figsize=(5.2 * len(domains), 5), squeeze=False, sharey=True, layout="constrained")
     for ax, d in zip(axes[0], domains):
         A = agree[d].numpy()
         im = ax.imshow(A, cmap="magma", vmin=max(0, A.min() - 5), vmax=100)
@@ -611,14 +611,14 @@ def tsne_figures(sv, cfg, stats, names, domains, args):
 
     def legend_classes(ax, present):
         h = [plt.Line2D([], [], marker="o", ls="", color=colors[c], label=classes[c]) for c in sorted(present)]
-        ax.legend(handles=h, fontsize=6, ncol=2, loc="center left", bbox_to_anchor=(1, 0.5))
+        ax.legend(handles=h, fontsize=6, ncol=1, loc="center left", bbox_to_anchor=(1, 0.5), frameon=False)
 
     def legend_domains(ax):
         h = [plt.Line2D([], [], marker="o", ls="", color=dc[d], label=d) for d in domains]
         ax.legend(handles=h, loc="best")
 
     for mn, (Z, ys, ds) in pix.items():
-        fig, axes = plt.subplots(1, 2, figsize=(13, 5.4))
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5.4), layout="constrained")
         axes[0].scatter(Z[:, 0], Z[:, 1], c=colors[ys], s=3, lw=0)
         axes[0].set_title(f"{mn}: pixel features by class")
         legend_classes(axes[0], set(ys.tolist()))
@@ -728,14 +728,17 @@ def main():
 
     device = get_device(cfg)
     splits = maybe_cache(cfg, discover_all(cfg))
-    doms = cfg["protocol"].get("eval_on") or list(cfg["domains"])
-    loaders = {}
+    doms = eval_domains(cfg)
+    loaders, used = {}, {}
     for d in doms:
         rows = [r for r in splits[d].get(a.split, []) if r.mask]
+        available = len(rows)
         if a.max_images and len(rows) > a.max_images:
             rows = [rows[i] for i in np.linspace(0, len(rows) - 1, a.max_images).round().astype(int)]
         if rows:
+            used[d] = {"used": len(rows), "available": available}
             loaders[d] = make_loader(cfg, rows, "eval", shuffle=False, batch_size=a.batch_size or cfg["eval"].get("batch_size"))
+    (sv.out / "tables" / "inference_images.json").write_text(json.dumps(used, indent=2))   # test images behind the figures
     models = build_models(cfg, run, device)
     if not models or not loaders:
         print("[viz] no checkpoints or no labelled split to run on; done")
